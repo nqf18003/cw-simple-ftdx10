@@ -18,7 +18,7 @@ The screen can be switched between English and Japanese.
 - **Shift only the TX frequency (TX CLAR)**: a slider shifts the TX frequency by ±100 Hz (±1000 Hz with "×10").
   TX CLAR is turned on automatically when you connect. This helps you avoid calling exactly on the other station's frequency.
   If you turn the CLAR knob on the radio, the screen follows it.
-- **RX frequency knob**: turn the big knob to change the RX frequency (VFO-A). The step can be 1 Hz / 10 Hz / 100 Hz / 1 kHz.
+- **RX frequency knob**: turn the big knob to change the RX frequency (VFO-B when you have switched to it with the A/B key, otherwise VFO-A). The step can be 1 Hz / 10 Hz / 100 Hz / 1 kHz.
   Pressing a step button rounds the current frequency to that step.
   After the frequency is changed elsewhere (e.g. with the radio's dial), the step that matches its lowest non-zero digit
   is chosen automatically the next time you turn the knob (e.g. 7.001.100 → 100 Hz).

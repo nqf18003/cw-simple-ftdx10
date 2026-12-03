@@ -7,6 +7,8 @@ CW スピード・RF パワー、フィルター、ログソフト用の中継�
 使う CAT コマンド（FTDX10 CAT Operation Reference Manual より）:
   ID;              → ID0761;   つながっている無線機が FTDX10 か確かめる
   IF;              → 状態（VFO-A 周波数・CLAR のずれ・RX/TX CLAR の ON/OFF）
+  VS;              → VS0（VFO-A を使っている）／VS1（A/B ボタンで VFO-B）
+  OI;              → VFO-B の状態（IF と同じ形）。B のときは IF の代わりにこれを読み、周波数は FB で変える
   CF001+0500;      CLAR のずれを +500 Hz にする（P1=0 MAIN, P2=0, P3=1 周波数）
   CF00001000;      RX CLAR OFF・TX CLAR ON（P3=0 設定, P4=RX, P5=TX）
   CF00000000;      RX CLAR OFF・TX CLAR OFF
@@ -28,10 +30,12 @@ try:
 except ImportError:  # selftest だけなら無くても動くようにする
     serial = None
 
-VERSION = "2.2.1"
+VERSION = "2.3.0"
 BAUDS = [38400, 19200, 9600, 4800]
 MAX_OFFSET = 9990  # FTDX10 のクラリファイアは ±9.99 kHz
-POLL_MS = 1000
+POLL_MS = 500       # 周波数・モード・ずれを読み直す間隔（v2.3.0 で 1000 → 500。本体のダイヤルへの反応を速く）
+SUSPECT_S = 2.0     # 周波数・ずれを送ってからこの秒数のうちに A/B が切り替わったら、両方の VFO のずれを疑って覚えた値に戻す
+CW_EVERY = 2       # CW・パワー・フィルターは、読み直し何回に 1 回読むか（2 → 約 1 秒ごと。前と同じ）
 DEFAULT_OFFSET = 50  # 初めて起動したときのずらす量（ユーザーがいちばんよく使う値）
 KNOB_SIZE = 230      # つまみの大きさ（ピクセル）
 DEG_PER_STEP = 10    # つまみを何度回すと 1 目盛り進むか
@@ -54,7 +58,7 @@ POWER_RETRY_MS = 1500        # 電源を入れた後、接続を試す間隔
 POWER_PROBE_S = 0.1          # 待っている間、ID; の返事を待つ時間（短くして画面が止まらないように）
 POWER_OFF_CHECK_MS = 700     # PS0; を送ってから、切れたか（ID; に答えなくなったか）確かめるまで
 POWER_OFF_TRIES = 3          # 切れていなければ、この回数まで PS0; を送り直す
-NO_ANSWER_LIMIT = 3          # 1 秒ごとの読み直しで、続けてこの回数返事が無ければ「電源が切れた」と考えて切断する
+NO_ANSWER_LIMIT = 6          # 0.5 秒ごとの読み直しで、続けてこの回数（約 3 秒）返事が無ければ「電源が切れた」と考えて切断する
 POWER_WAIT_S = 15            # 電源を入れた後、この秒数つながらなければあきらめる
 
 # フィルター（CAT 説明書の SH・RF より）
@@ -204,6 +208,14 @@ def app_dir():
 
 
 SETTINGS_PATH = os.path.join(app_dir(), "cw_simple_settings.json")
+CAT_LOG_PATH = os.path.join(app_dir(), "cat_log.txt")
+CAT_LOG = None   # --catlog で起動したときだけ、無線機とのやりとりを cat_log.txt に書く（不具合を調べるため。周波数などだけ）
+
+
+def catlog(text):
+    if CAT_LOG:
+        CAT_LOG.write(f"{time.strftime('%H:%M:%S')}.{int(time.time() * 1000) % 1000:03d} {text}\n")
+        CAT_LOG.flush()
 OLD_SETTINGS_PATH = os.path.join(app_dir(), "ftdx10_clar_settings.json")  # v1.x の名前。あれば引き継ぐ
 
 
@@ -222,9 +234,9 @@ def cmd_clar_switch(rx_on, tx_on):
     return f"CF000{int(bool(rx_on))}{int(bool(tx_on))}000;"
 
 
-def cmd_set_freq(hz):
-    """VFO-A の周波数を設定するコマンド。例: 7041000 → 'FA007041000;'"""
-    return f"FA{int(hz):09d};"
+def cmd_set_freq(hz, vfo="A"):
+    """周波数を設定するコマンド。例: 7041000 → 'FA007041000;'（VFO-B なら 'FB007041000;'）"""
+    return f"F{'B' if vfo == 'B' else 'A'}{int(hz):09d};"
 
 
 def round_to_step(hz, step):
@@ -277,8 +289,8 @@ def split_cmds(buf):
 
 
 def parse_if(ans):
-    """IF の答え（28 文字）を読む。読めなければ None。"""
-    if not ans or not ans.startswith("IF") or not ans.endswith(";") or len(ans) < 28:
+    """IF（VFO-A）・OI（VFO-B）の答え（28 文字）を読む。読めなければ None。"""
+    if not ans or ans[:2] not in ("IF", "OI") or not ans.endswith(";") or len(ans) < 23:
         return None
     try:
         freq = int(ans[5:14])
@@ -315,6 +327,8 @@ def fmt_freq(hz):
 class Radio:
     def __init__(self, port_obj):
         self.ser = port_obj
+        self.vfo = "A"       # 今使っている VFO（A/B ボタンで B にすると "B"）
+        self.vs_ok = True    # VS に答える無線機か（答えなければ聞くのをやめ、いつも A）
 
     @classmethod
     def open(cls, port, baud, timeout=0.3):
@@ -340,6 +354,7 @@ class Radio:
             pass
 
     def send(self, cmd):
+        catlog("> " + cmd)
         self.ser.write(cmd.encode("ascii"))
         self.ser.flush()
 
@@ -347,7 +362,9 @@ class Radio:
         self.ser.reset_input_buffer()
         self.send(cmd)
         data = self.ser.read_until(b";")
-        return data.decode("ascii", "replace").strip()
+        ans = data.decode("ascii", "replace").strip()
+        catlog("< " + ans)
+        return ans
 
     def identify(self):
         return self.query("ID;")
@@ -378,14 +395,46 @@ class Radio:
         return ""
 
     def status(self):
-        return parse_if(self.query("IF;"))
+        """今使っている VFO の状態を読む（v2.3.0）。FTDX10 の A/B ボタンは「使う VFO」を切り替え、IF はいつも A なので、
+        先に VS で聞き、B なら OI を読む。結果に "vfo"（"A" か "B"）を足す。"""
+        if self.vs_ok:
+            ans = self.query("VS;")
+            if ans.startswith("VS") and len(ans) >= 4:
+                self.vfo = "B" if ans[2] == "1" else "A"
+            else:
+                st = parse_if(self.query("IF;"))
+                if st:  # IF には答えるのに VS に答えない → この無線機には聞かない
+                    self.vs_ok, self.vfo = False, "A"
+                    st["vfo"] = "A"
+                return st
+        st = parse_if(self.query("OI;" if self.vfo == "B" else "IF;"))
+        if st:
+            st["vfo"] = self.vfo
+        return st
+
+    def vfo_changed(self):
+        """VS で使っている VFO を聞き直す。前に読んだときから A/B が切り替わっていれば True（self.vfo も新しい方にする）。"""
+        if not self.vs_ok:
+            return False
+        ans = self.query("VS;")
+        if ans.startswith("VS") and len(ans) >= 4:
+            v = "B" if ans[2] == "1" else "A"
+            if v != self.vfo:
+                self.vfo = v
+                return True
+        return False
 
     def apply_tx_offset(self, hz):
         """送信だけ hz ずらす。成功したら IF の結果を返す。"""
+        before = self.vfo
         self.send(cmd_set_offset(hz))
         self.send(cmd_clar_switch(rx_on=False, tx_on=True))
         st = self.status()
         if st and st["offset"] == hz and st["tx_clar"] and not st["rx_clar"]:
+            return st
+        if self.vfo != before:
+            # 送っている間に A/B が切り替わった。合わないのは別の VFO を読んだから。予備（RC で 0 にしてから入れ直す）を
+            # 送ると、新しい VFO のずれを壊すので送らない（v2.3.0）
             return st
         # 予備: 古い形のコマンドでやり直す
         self.send("RC;")
@@ -705,6 +754,12 @@ class App(tk.Tk):
         self.last_st = None
         self.last_restore = 0.0
         self.last_freq_change = 0.0  # このソフトやログソフトが周波数を変えた時刻
+        self.last_vfo = None         # 前に読んだときの VFO（"A"/"B"）。変わったら A/B ボタンが押された
+        self.vfo_stale = False       # つまみを回している間に A/B が切り替わり、まだ新しい VFO を読んでいない
+        self.vfo_offset = {}         # VFO ごとに覚えている送信のずれ（Hz）。{"A": 50, "B": 120}
+        self.suspect_vfo = set()     # 切り替わりの最中に CF が効いたかもしれない VFO（読んだら覚えた値に戻す）
+        self.last_cf_write = 0.0     # 周波数・ずれ（FA/FB/CF）を最後に送った時刻
+        self.poll_count = 0
         self.tune_target = None
         self.tune_job = None
         self.last_tune = 0.0
@@ -1293,6 +1348,8 @@ class App(tk.Tk):
                             try:  # 外れた送信のずれを、すぐ送り直す
                                 self.radio.send(cmd_set_offset(self.offset_hz))
                                 self.radio.send(cmd_clar_switch(rx_on=False, tx_on=True))
+                                self.last_cf_write = time.monotonic()
+                                self.check_cf_vfo()  # 送っている最中に A/B が押されていたら、あとで戻す
                             except Exception as e:
                                 self.disconnect("m_lost", e=e)
                                 return
@@ -1360,6 +1417,8 @@ class App(tk.Tk):
         self.poll_job = self.tune_job = None
         self.tune_target = None
         self.no_answer = 0
+        self.last_vfo, self.vfo_stale = None, False
+        self.vfo_offset, self.suspect_vfo = {}, set()
         self.last_tune = 0.0  # つないだ直後に、すぐ周波数を読めるように
         if self.radio:
             self.radio.close()
@@ -1439,10 +1498,28 @@ class App(tk.Tk):
             messagebox.showwarning(self.t("app_name"), str(e))
             return
         try:
+            if self.radio.vfo_changed():
+                # 前に読んだときから A/B が切り替わっていた。この値は前の VFO のものなので送らず、読み直す（v2.3.0）
+                catlog("# apply: A/B が変わっていたので送らない")
+                self.vfo_stale = True
+                self.refresh_soon()
+                return
+            before = self.radio.vfo
             st = self.radio.apply_tx_offset(hz)
+            self.last_cf_write = time.monotonic()
         except Exception as e:
             self.disconnect("m_lost", e=e)
             return
+        if self.radio.vfo != before:
+            # 送っている間に A/B が切り替わった → 両方の VFO をあとで覚えた値に戻す
+            catlog(f"# apply: 送っている間に {before} → {self.radio.vfo}")
+            self.suspect_vfo.update((before, self.radio.vfo))
+            self.vfo_stale = True
+            self.refresh_soon()
+            return
+        if not restored and st and st["tx_clar"] and st["offset"] == hz:
+            self.vfo_offset[before] = hz      # 人がスライダーで決めた値を、この VFO の値として覚える
+            self.suspect_vfo.discard(before)
         self.save_settings()
         self.show_status(st)
         if st and st["tx_clar"] and st["offset"] == hz:
@@ -1480,7 +1557,7 @@ class App(tk.Tk):
         return self.tune_job is not None or time.monotonic() - self.last_tune < TUNE_HOLD_S
 
     def on_knob(self, steps):
-        if not self.radio or not self.last_st:
+        if not self.radio or not self.last_st or self.vfo_stale:  # A/B が変わった直後は、新しい VFO を読むまで待つ
             return
         base = self.tune_target if self.tune_target is not None else self.last_st["freq"]
         if self.tune_target is None and base != self.step_freq:
@@ -1497,15 +1574,42 @@ class App(tk.Tk):
         if not self.radio or self.tune_target is None:
             return
         try:
-            self.radio.send(cmd_set_freq(self.tune_target))
+            if self.radio.vfo_changed():
+                # 回している間に A/B ボタンが押された。前の VFO の周波数を新しい VFO に送らず、ずれも上書きしない。
+                # 回している間は読み直さないので、すぐ読み直して新しい VFO の周波数・ずれを表示する（v2.3.0）
+                self.tune_target = None
+                self.last_tune = 0.0
+                self.vfo_stale = True
+                self.refresh_soon()
+                return
+            self.radio.send(cmd_set_freq(self.tune_target, self.radio.vfo))  # B で運用中なら FB
             # 無線機は周波数を変えると送信のずれを外すので、すぐ後ろでずれ（TX CLAR ON）を送り直す
             self.radio.send(cmd_set_offset(self.offset_hz))
             self.radio.send(cmd_clar_switch(rx_on=False, tx_on=True))
+            self.last_cf_write = time.monotonic()
+            if self.check_cf_vfo():
+                return
         except Exception as e:
             self.disconnect("m_lost", e=e)
             return
         self.step_freq = self.tune_target
         self.last_tune = self.last_freq_change = time.monotonic()
+
+    def check_cf_vfo(self):
+        """ずれ（CF）を送った後に、送っている最中に A/B が押されなかったか VS で確かめる。
+        押されていたら、CF は新しい VFO に効いてしまい（前の VFO の値がコピーされる）、前の VFO は周波数を変えたときに
+        外れたずれが戻らないまま（0 になる）かもしれない（2026-12-03 実機）。両方を「あやしい」に入れ、
+        その VFO を読んだとき覚えておいた値に戻す（poll。新しい方はすぐ読み直す）。押されていたら True。"""
+        old = self.radio.vfo
+        if not self.radio.vfo_changed():
+            return False
+        catlog(f"# 送っている間に {old} → {self.radio.vfo}")
+        self.suspect_vfo.update((old, self.radio.vfo))
+        self.tune_target = None
+        self.last_tune = 0.0
+        self.vfo_stale = True
+        self.refresh_soon()
+        return True
 
     def knob_released(self):
         """つまみから手を離したら、待たずに最後の周波数と送信のずれを送る。"""
@@ -1538,14 +1642,47 @@ class App(tk.Tk):
                 self.poll_job = self.after(POLL_MS, self.poll)
                 return
             self.no_answer = 0
-            self.sync_tx_shift(st)
+            vfo = st.get("vfo")
+            calm = time.monotonic() - self.last_cf_write >= SUSPECT_S   # 周波数・ずれを送ってから 2 秒たった
+            if vfo != self.last_vfo:
+                if self.last_vfo is not None:
+                    # A/B ボタンで切り替わった。ずれは VFO ごとに無線機が覚えているので、このソフトの値で戻さず、
+                    # 無線機の値に合わせる（直前につまみを回していても「無線機が外した」とは考えない）
+                    self.last_freq_change = 0.0
+                    if not calm:
+                        # 送ってすぐの切り替わり: 送った CF が新しい VFO に効いた（コピー）、前の VFO で無線機が
+                        # 外したずれが戻っていない（0）、無線機が遅れて外す、のどれかがありうる → 両方をあやしいとする
+                        self.suspect_vfo.update((self.last_vfo, vfo))
+                    catlog(f"# 切り替わり {self.last_vfo} → {vfo} calm={calm} 覚えた値={self.vfo_offset}")
+                self.last_vfo = vfo
+            self.vfo_stale = False
+            want = self.vfo_offset.get(vfo)
+            if vfo in self.suspect_vfo:
+                # 切り替わりのころに送った CF が、この VFO に効いたかもしれない → 覚えておいた値と違えば戻す。
+                # 落ち着く（送ってから 2 秒）までは見張り続ける（無線機が遅れて外すことがあるため）
+                if calm or want is None:
+                    self.suspect_vfo.discard(vfo)
+                if want is not None and not (st["tx_clar"] and not st["rx_clar"] and st["offset"] == want):
+                    catlog(f"# {vfo} を {st['offset']} から覚えた値 {want} に戻す")
+                    self.follow_radio_offset(want)
+                    self.apply(restored=True)
+                    st = None
+            if st:
+                self.sync_tx_shift(st)
             if not self.radio:
                 return
-            try:
-                self.refresh_cw()
-            except Exception as e:
-                self.disconnect("m_lost", e=e)
-                return
+            # この VFO のずれを覚える（落ち着いていて、あやしくなく、無線機とこのソフトの値がそろっているときだけ）
+            st = self.last_st
+            if (calm and vfo not in self.suspect_vfo and st and st.get("vfo") == vfo
+                    and st["tx_clar"] and not st["rx_clar"] and st["offset"] == self.offset_hz):
+                self.vfo_offset[vfo] = self.offset_hz
+            self.poll_count += 1
+            if self.poll_count % CW_EVERY == 0:  # CW・パワー・フィルターは約 1 秒ごと（周波数の読み直しを速くするため）
+                try:
+                    self.refresh_cw()
+                except Exception as e:
+                    self.disconnect("m_lost", e=e)
+                    return
         if self.poll_job is None:  # 中継の refresh_soon で別に予約されていなければ
             self.poll_job = self.after(POLL_MS, self.poll)
 
@@ -1624,6 +1761,7 @@ class FakeFTDX10:
         self.vals = {"KR": "1", "BI": "0", "KS": "025", "PC": "050"}
         self.width, self.roof = 13, "2"
         self.mode = "2"
+        self.vfo, self.freq_b, self.mode_b, self.has_vs = "0", 10120000, "3", True
         self.fa_clears_clar = False
         self.power, self.woke = True, False
         self.ignore_ps0 = 0
@@ -1658,9 +1796,14 @@ class FakeFTDX10:
                 self.out += b"PS1;"
             elif c == "ID":
                 self.out += b"ID0761;"
-            elif c == "IF":
-                self.out += (f"IF001{self.freq:09d}{'-' if self.offset < 0 else '+'}"
-                             f"{abs(self.offset):04d}{int(self.rx)}{int(self.tx)}{self.mode}00000;").encode()
+            elif c in ("IF", "OI"):
+                f, m = (self.freq, self.mode) if c == "IF" else (self.freq_b, self.mode_b)
+                self.out += (f"{c}001{f:09d}{'-' if self.offset < 0 else '+'}"
+                             f"{abs(self.offset):04d}{int(self.rx)}{int(self.tx)}{m}00000;").encode()
+            elif c == "VS" and self.has_vs:
+                self.out += f"VS{self.vfo};".encode()
+            elif c.startswith("FB") and len(c) > 2:
+                self.freq_b = int(c[2:])
             elif c.startswith("CF001"):
                 self.offset = int(c[5:10])
             elif c.startswith("CF000"):
@@ -1728,6 +1871,25 @@ def selftest():
     assert cmd_set_freq(7041000) == "FA007041000;" and cmd_set_freq(50313000) == "FA050313000;"
     r.send(cmd_set_freq(14074000))
     assert r.status()["freq"] == 14074000
+    # VFO-B（A/B ボタンで B）: OI を読み、周波数は FB で変える。A は動かさない（v2.3.0）
+    assert cmd_set_freq(10120000, "B") == "FB010120000;"
+    fake.vfo = "1"
+    st = r.status()
+    assert st["vfo"] == "B" and st["freq"] == 10120000 and st["mode"] == "CW-U", st
+    r.send(cmd_set_freq(10125000, r.vfo))
+    assert fake.freq_b == 10125000 and fake.freq == 14074000
+    assert r.status()["freq"] == 10125000
+    fake.vfo = "0"
+    assert r.vfo_changed() and r.vfo == "A" and not r.vfo_changed()  # 回している間の A/B の切り替えに気づく
+    st = r.status()
+    assert st["vfo"] == "A" and st["freq"] == 14074000 and r.vfo == "A", st
+    # VS に答えない無線機: いつも A を読み、VS は 1 回しか聞かない
+    fake.has_vs, fake.vfo = False, "1"
+    r2 = Radio(fake)
+    assert r2.status()["freq"] == 14074000 and not r2.vs_ok
+    n = fake.log.count("VS;")
+    assert r2.status()["vfo"] == "A" and fake.log.count("VS;") == n
+    fake.has_vs, fake.vfo = True, "0"
     assert fmt_freq(7041000) == "7.041.000"
 
     # CW・パワー
@@ -1794,4 +1956,7 @@ if __name__ == "__main__":
     if "--selftest" in sys.argv:
         selftest()
     else:
+        if "--catlog" in sys.argv:  # 調べるときだけ: 無線機とのやりとりを exe と同じフォルダの cat_log.txt に書く
+            CAT_LOG = open(CAT_LOG_PATH, "a", encoding="utf-8")
+            catlog(f"=== 起動 v{VERSION} ===")
         App().mainloop()
