@@ -30,7 +30,7 @@ try:
 except ImportError:  # selftest だけなら無くても動くようにする
     serial = None
 
-VERSION = "2.3.0"
+VERSION = "2.3.1"
 BAUDS = [38400, 19200, 9600, 4800]
 MAX_OFFSET = 9990  # FTDX10 のクラリファイアは ±9.99 kHz
 POLL_MS = 500       # 周波数・モード・ずれを読み直す間隔（v2.3.0 で 1000 → 500。本体のダイヤルへの反応を速く）
@@ -329,6 +329,7 @@ class Radio:
         self.ser = port_obj
         self.vfo = "A"       # 今使っている VFO（A/B ボタンで B にすると "B"）
         self.vs_ok = True    # VS に答える無線機か（答えなければ聞くのをやめ、いつも A）
+        self.vs_seen = False  # 一度でも VS に正しく答えたか（答えたことがあれば、乱れても聞くのをやめない）
 
     @classmethod
     def open(cls, port, baud, timeout=0.3):
@@ -398,9 +399,13 @@ class Radio:
         """今使っている VFO の状態を読む（v2.3.0）。FTDX10 の A/B ボタンは「使う VFO」を切り替え、IF はいつも A なので、
         先に VS で聞き、B なら OI を読む。結果に "vfo"（"A" か "B"）を足す。"""
         if self.vs_ok:
-            ans = self.query("VS;")
-            if ans.startswith("VS") and len(ans) >= 4:
-                self.vfo = "B" if ans[2] == "1" else "A"
+            v = self.ask_vs()
+            if v:
+                self.vfo = v
+            elif self.vs_seen:
+                # 前は VS に答えていた。A/B を押した直後などに一瞬「?;」が返ることがある（2026-12-03 の記録）。
+                # ここで聞くのをやめると、ずっと A しか表示しなくなる（2026-12-04 実機）→ 前の VFO のまま読む（v2.3.1）
+                catlog(f"# VS の答えが乱れた。前の VFO {self.vfo} のまま読む")
             else:
                 st = parse_if(self.query("IF;"))
                 if st:  # IF には答えるのに VS に答えない → この無線機には聞かない
@@ -416,13 +421,23 @@ class Radio:
         """VS で使っている VFO を聞き直す。前に読んだときから A/B が切り替わっていれば True（self.vfo も新しい方にする）。"""
         if not self.vs_ok:
             return False
-        ans = self.query("VS;")
-        if ans.startswith("VS") and len(ans) >= 4:
-            v = "B" if ans[2] == "1" else "A"
-            if v != self.vfo:
-                self.vfo = v
-                return True
+        v = self.ask_vs()
+        if v and v != self.vfo:
+            self.vfo = v
+            return True
         return False
+
+    def ask_vs(self):
+        """VS で使っている VFO を聞く。"A"・"B"、答えが乱れたら None。A/B を押した直後は「?;」が返ることがあるので、
+        乱れたら少し待って 1 回だけ聞き直す（v2.3.1）。"""
+        for i in range(2):
+            ans = self.query("VS;")
+            if ans.startswith("VS") and len(ans) >= 4 and ans[2] in "01":
+                self.vs_seen = True
+                return "B" if ans[2] == "1" else "A"
+            if i == 0:
+                time.sleep(0.05)
+        return None
 
     def apply_tx_offset(self, hz):
         """送信だけ hz ずらす。成功したら IF の結果を返す。"""
@@ -1334,6 +1349,19 @@ class App(tk.Tk):
                 cmds, self.relay_buf = split_cmds(self.relay_buf)
                 self.relay_buf = self.relay_buf[-64:]  # ; が来ないごみは捨てる
                 for cmd in cmds:
+                    if not is_read_cmd(cmd) and cmd[:2].upper() in FREQ_CHANGE_CODES:
+                        # ログソフトが周波数を変えた: 無線機はずれの値を 0 にするので、ずれの値を同じ 1 回で送り直す
+                        # （TX CLAR の ON は残るので送らない。v2.3.1）
+                        changed = True
+                        self.last_freq_change = time.monotonic()
+                        try:
+                            self.radio.send(cmd + cmd_set_offset(self.offset_hz))
+                            self.last_cf_write = time.monotonic()
+                            self.check_cf_vfo()  # 送っている最中に A/B が押されていたら、あとで戻す
+                        except Exception as e:
+                            self.disconnect("m_lost", e=e)
+                            return
+                        continue
                     try:
                         ans = self.radio.relay(cmd)
                     except Exception as e:
@@ -1343,16 +1371,6 @@ class App(tk.Tk):
                         self.relay_ser.write(ans.encode("ascii"))
                     elif not is_read_cmd(cmd):
                         changed = True
-                        if cmd[:2].upper() in FREQ_CHANGE_CODES:  # ログソフトが周波数を変えた
-                            self.last_freq_change = time.monotonic()
-                            try:  # 外れた送信のずれを、すぐ送り直す
-                                self.radio.send(cmd_set_offset(self.offset_hz))
-                                self.radio.send(cmd_clar_switch(rx_on=False, tx_on=True))
-                                self.last_cf_write = time.monotonic()
-                                self.check_cf_vfo()  # 送っている最中に A/B が押されていたら、あとで戻す
-                            except Exception as e:
-                                self.disconnect("m_lost", e=e)
-                                return
         except Exception as e:
             self.stop_relay()
             self.set_relay_state("relay_stopped", "#c62828")
@@ -1582,10 +1600,10 @@ class App(tk.Tk):
                 self.vfo_stale = True
                 self.refresh_soon()
                 return
-            self.radio.send(cmd_set_freq(self.tune_target, self.radio.vfo))  # B で運用中なら FB
-            # 無線機は周波数を変えると送信のずれを外すので、すぐ後ろでずれ（TX CLAR ON）を送り直す
-            self.radio.send(cmd_set_offset(self.offset_hz))
-            self.radio.send(cmd_clar_switch(rx_on=False, tx_on=True))
+            # 無線機は CAT で周波数を変えると、ずれの値を 0 にする（TX CLAR の ON は残る。2026-12-04 実機）。
+            # そこで周波数（B で運用中なら FB）とずれの値を 1 回にまとめて送り、間をできるだけ短くする。
+            # ON は送り直さない（命令が 1 つ減り、A/B を押した瞬間と重なりにくい。外れていたら sync_tx_shift が戻す）（v2.3.1）
+            self.radio.send(cmd_set_freq(self.tune_target, self.radio.vfo) + cmd_set_offset(self.offset_hz))
             self.last_cf_write = time.monotonic()
             if self.check_cf_vfo():
                 return
@@ -1763,6 +1781,7 @@ class FakeFTDX10:
         self.mode = "2"
         self.vfo, self.freq_b, self.mode_b, self.has_vs = "0", 10120000, "3", True
         self.fa_clears_clar = False
+        self.vs_glitch = 0
         self.power, self.woke = True, False
         self.ignore_ps0 = 0
         self.out = b""
@@ -1801,9 +1820,15 @@ class FakeFTDX10:
                 self.out += (f"{c}001{f:09d}{'-' if self.offset < 0 else '+'}"
                              f"{abs(self.offset):04d}{int(self.rx)}{int(self.tx)}{m}00000;").encode()
             elif c == "VS" and self.has_vs:
-                self.out += f"VS{self.vfo};".encode()
+                if self.vs_glitch > 0:  # A/B を押した直後に「?;」を返す実機のまね
+                    self.vs_glitch -= 1
+                    self.out += b"?;"
+                else:
+                    self.out += f"VS{self.vfo};".encode()
             elif c.startswith("FB") and len(c) > 2:
                 self.freq_b = int(c[2:])
+                if self.fa_clears_clar:
+                    self.offset = 0
             elif c.startswith("CF001"):
                 self.offset = int(c[5:10])
             elif c.startswith("CF000"):
@@ -1812,8 +1837,8 @@ class FakeFTDX10:
                 self.offset = 0
             elif c.startswith("FA") and len(c) > 2:
                 self.freq = int(c[2:])
-                if self.fa_clears_clar:  # 周波数を変えると TX CLAR が外れる無線機のまね
-                    self.tx, self.offset = False, 0
+                if self.fa_clears_clar:  # CAT で周波数を変えると、ずれの値が 0 になる（TX CLAR の ON は残る）実機のまね
+                    self.offset = 0
             elif c == "FA":
                 self.out += f"FA{self.freq:09d};".encode()
             elif c[:2] in self.vals:
@@ -1883,6 +1908,19 @@ def selftest():
     assert r.vfo_changed() and r.vfo == "A" and not r.vfo_changed()  # 回している間の A/B の切り替えに気づく
     st = r.status()
     assert st["vfo"] == "A" and st["freq"] == 14074000 and r.vfo == "A", st
+    # VS の答えが一瞬乱れても（?;）、聞くのをやめない。1 回なら聞き直しで直り、2 回続けば前の VFO のまま読む（v2.3.1）
+    fake.vfo = "1"
+    fake.vs_glitch = 1
+    st = r.status()
+    assert st["vfo"] == "B" and st["freq"] == 10125000 and r.vs_ok, st
+    fake.vs_glitch = 2
+    st = r.status()
+    assert st["vfo"] == "B" and st["freq"] == 10125000 and r.vs_ok, st
+    fake.vs_glitch = 2
+    fake.vfo = "0"
+    assert not r.vfo_changed() and r.vs_ok   # 乱れている間は「変わった」と言わない
+    st = r.status()
+    assert st["vfo"] == "A" and st["freq"] == 14074000 and r.vs_ok, st
     # VS に答えない無線機: いつも A を読み、VS は 1 回しか聞かない
     fake.has_vs, fake.vfo = False, "1"
     r2 = Radio(fake)
@@ -1890,6 +1928,17 @@ def selftest():
     n = fake.log.count("VS;")
     assert r2.status()["vfo"] == "A" and fake.log.count("VS;") == n
     fake.has_vs, fake.vfo = True, "0"
+    # CAT で周波数を変えるとずれの値が 0 になる無線機: 周波数とずれを 1 回で送れば戻る。ON は残る（v2.3.1）
+    fake.fa_clears_clar = True
+    r.apply_tx_offset(600)
+    r.send(cmd_set_freq(14075000))
+    assert r.status()["offset"] == 0 and r.status()["tx_clar"]
+    r.send(cmd_set_freq(14076000) + cmd_set_offset(600))
+    st = r.status()
+    assert st["freq"] == 14076000 and st["offset"] == 600 and st["tx_clar"] and not st["rx_clar"], st
+    fake.fa_clears_clar = False
+    r.clear()
+    r.send(cmd_set_freq(14074000))  # このあとのテストのために元の周波数に戻す
     assert fmt_freq(7041000) == "7.041.000"
 
     # CW・パワー
