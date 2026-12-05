@@ -30,13 +30,13 @@ try:
 except ImportError:  # selftest だけなら無くても動くようにする
     serial = None
 
-VERSION = "2.3.1"
+VERSION = "2.4.0"
 BAUDS = [38400, 19200, 9600, 4800]
 MAX_OFFSET = 9990  # FTDX10 のクラリファイアは ±9.99 kHz
 POLL_MS = 500       # 周波数・モード・ずれを読み直す間隔（v2.3.0 で 1000 → 500。本体のダイヤルへの反応を速く）
 SUSPECT_S = 2.0     # 周波数・ずれを送ってからこの秒数のうちに A/B が切り替わったら、両方の VFO のずれを疑って覚えた値に戻す
 CW_EVERY = 2       # CW・パワー・フィルターは、読み直し何回に 1 回読むか（2 → 約 1 秒ごと。前と同じ）
-DEFAULT_OFFSET = 50  # 初めて起動したときのずらす量（ユーザーがいちばんよく使う値）
+DEFAULT_OFFSET = 0  # 数字でない値を直すときのずらす量（v2.4.0 から起動時は 0）
 KNOB_SIZE = 230      # つまみの大きさ（ピクセル）
 DEG_PER_STEP = 10    # つまみを何度回すと 1 目盛り進むか
 TUNE_SEND_MS = 60    # つまみを回したとき、この間隔でまとめて無線機に送る
@@ -123,26 +123,24 @@ TEXTS = {
     "baud": ("速さ (bps)", "Speed (bps)"),
     "connect": ("接続", "Connect"),
     "disconnect": ("切断", "Disconnect"),
-    "relay": ("中継する", "Relay"),
-    "relay_hint": ("↑ ログソフト（CTESTWIN など）とつなぐ仮想 COM（com0com）の片方",
-                   "↑ One side of the virtual COM pair (com0com) shared with your logger (e.g. CTESTWIN)"),
+    "relay": ("中継", "Relay"),
+    "relay_hint": ("↑ ログソフト用の仮想 COM（com0com）", "↑ Virtual COM for the logger (com0com)"),
     "relaying": ("中継中", "Relaying"),
     "relay_failed": ("失敗", "Failed"),
     "relay_stopped": ("停止", "Stopped"),
-    "f_offset": ("送信をずらす量（スライダーから手を離すと送ります）",
-                 "TX offset (sent when you release the slider)"),
+    "f_offset": ("送信オフセット（TX CLAR）", "TX offset (TX CLAR)"),
     "x10": ("×10（±1000 Hz）", "×10 (±1000 Hz)"),
-    "offset_hint": ("接続すると、送信をこの量だけずらします。無線機の CLAR で変えると、ここも合わせて変わります",
-                    "When connected, TX is shifted by this amount. Changing CLAR on the radio updates it here too."),
-    "f_status": ("無線機の今の状態（つまみで受信周波数を変えられます）",
-                 "Radio status (turn the knob to change the RX frequency)"),
+    "clar_chk": ("TX CLAR", "TX CLAR"),
+    "wheel_rev": ("ホイール反転", "Reverse wheel"),
+    "offset_hint": ("無線機の CLAR と連動します", "Linked with CLAR on the radio"),
+    "f_status": ("周波数（つまみで受信周波数を変更）", "Frequency (turn the knob to change RX)"),
     "rx": ("受信", "RX"),
     "tx": ("送信", "TX"),
     "step": ("1目盛り", "Step"),
-    "txd_shift": ("受信から {d:+d} Hz", "{d:+d} Hz from RX"),
-    "txd_same": ("受信と同じ", "Same as RX"),
-    "clar_line": ("CLAR のずれ {o:+d} Hz ／ RX CLAR {rx} ／ TX CLAR {tx}",
-                  "CLAR offset {o:+d} Hz / RX CLAR {rx} / TX CLAR {tx}"),
+    "txd_shift": ("RX {d:+d} Hz", "RX {d:+d} Hz"),
+    "txd_same": ("RX と同じ", "Same as RX"),
+    "clar_line": ("CLAR {o:+d} Hz ／ RX CLAR {rx} ／ TX CLAR {tx}",
+                  "CLAR {o:+d} Hz / RX CLAR {rx} / TX CLAR {tx}"),
     "f_cw": ("CW・送信パワー", "CW / TX power"),
     "keyer": ("キーヤー", "Keyer"),
     "bkin": ("ブレークイン", "Break-in"),
@@ -150,9 +148,9 @@ TEXTS = {
     "pwr": ("RF パワー  {v} W", "RF power  {v} W"),
     "f_filter": ("フィルター", "Filter"),
     "roofing": ("ルーフィング", "Roofing"),
-    "width": ("幅（WIDTH）  {v} Hz", "Width  {v} Hz"),
-    "width_none": ("幅（WIDTH）  このモードでは変えられません", "Width  not adjustable in this mode"),
-    "width_default": ("幅（WIDTH）  標準（フィルターに合わせた幅）", "Width  default (follows the roofing filter)"),
+    "width": ("WIDTH  {v} Hz", "WIDTH  {v} Hz"),
+    "width_none": ("WIDTH  このモードでは変更不可", "WIDTH  not adjustable in this mode"),
+    "width_default": ("WIDTH  標準", "WIDTH  default"),
     # 画面の一番下のお知らせ
     "m_start": ("COM ポートを選んで「接続」を押してください。", "Choose the COM port and press \"Connect\"."),
     "m_wpm": ("CW スピードを {v} WPM にしました。", "CW speed set to {v} WPM."),
@@ -163,13 +161,11 @@ TEXTS = {
                 "Frequency rounded to {step} Hz ({a} → {b} Hz)."),
     "m_toggle": ("{name}を {state} にしました。", "{name} turned {state}."),
     "m_lost": ("通信が切れました: {e}", "Connection lost: {e}"),
-    "m_relay_noport": ("中継に使う仮想 COM ポートが見つかりません。com0com を入れてから「更新」を押してください。",
-                       "No virtual COM port for relaying. Install com0com, then press \"Refresh\"."),
+    "m_relay_noport": ("仮想 COM（com0com）が見つかりません。", "No virtual COM port (com0com) found."),
     "m_relay_same": ("中継には、無線機とは別の COM ポート（com0com の仮想 COM）を選んでください。",
                      "For relaying, choose a COM port other than the radio's (a com0com virtual port)."),
     "m_relay_open_fail": ("中継用の {port} を開けませんでした: {e}", "Could not open {port} for relaying: {e}"),
-    "m_relaying": ("{port} で中継しています。ログソフトは、{port} と組になっている方の COM につないでください。",
-                   "Relaying on {port}. Connect your logger to the COM port paired with {port}."),
+    "m_relaying": ("{port} で中継中。ログソフトは対になる COM へ。", "Relaying on {port}. Connect the logger to its paired COM."),
     "m_relay_stopped": ("中継が止まりました: {e}", "Relay stopped: {e}"),
     "m_disconnected": ("切断しました。", "Disconnected."),
     "e_noport": ("COM ポートが見つかりません。USB ケーブルと無線機の電源を確かめてください。",
@@ -189,15 +185,13 @@ TEXTS = {
     "m_connected": ("{port}・{baud} bps でつながりました。{note}", "Connected on {port} at {baud} bps.{note}"),
     "note_not_ftdx10": ("（FTDX10 以外の答え: {info}）", " (answer is not from an FTDX10: {info})"),
     "e_offset_range": ("ずらす量は ±{max} Hz までです。", "The offset must be within ±{max} Hz."),
-    "m_restored": ("周波数を変えたら送信のずれが外れたので、{hz:+d} Hz に戻しました。",
-                   "The frequency change cleared the TX offset, so it was set back to {hz:+d} Hz."),
+    "m_restored": ("送信オフセットを {hz:+d} Hz に戻しました。", "TX offset set back to {hz:+d} Hz."),
+    "m_clar_set_off": ("TX CLAR を OFF・オフセット 0 にしました。", "TX CLAR OFF, offset 0."),
     "m_shifted": ("送信を {hz:+d} Hz ずらしました（受信はそのまま）。", "TX shifted by {hz:+d} Hz (RX unchanged)."),
     "m_mismatch": ("設定を送りましたが、無線機の状態が思ったとおりになっていません。無線機の表示を確かめてください。",
                    "Settings were sent, but the radio is not in the expected state. Please check the radio."),
-    "m_follow": ("無線機で送信のずれが {hz:+d} Hz に変わったので、合わせました。",
-                 "The TX offset was changed to {hz:+d} Hz on the radio, so it was updated here."),
-    "m_clar_off": ("無線機で TX CLAR が OFF（または RX CLAR が ON）になっています。スライダーを動かすと、TX CLAR ON に戻します。",
-                   "TX CLAR is OFF (or RX CLAR is ON) on the radio. Move the slider to turn TX CLAR back on."),
+    "m_follow": ("無線機の CLAR に合わせました（{hz:+d} Hz）。", "Followed the radio's CLAR ({hz:+d} Hz)."),
+    "m_clar_off": ("TX CLAR が OFF です。", "TX CLAR is OFF."),
 }
 
 
@@ -461,6 +455,11 @@ class Radio:
         self.send("XT1;")
         return self.status()
 
+    def set_clar_off(self):
+        """TX CLAR を OFF にして、ずれを 0 にする（無線機の電源を入れたときと同じ状態。v2.4.0）。IF の結果を返す。"""
+        self.send(cmd_set_offset(0) + cmd_clar_switch(rx_on=False, tx_on=False))
+        return self.status()
+
     def clear(self):
         self.send(cmd_clar_switch(rx_on=False, tx_on=False))
         self.send("RC;")
@@ -614,8 +613,12 @@ class Knob(tk.Canvas):
         self.prev = a
         self.turn(math.degrees(d))
 
+    reverse = False  # ホイールの向きを反転する（「ホイール反転」のチェック。v2.4.0）
+
     def wheel(self, e):
         n = int(e.delta / 120) or (1 if e.delta > 0 else -1)
+        if self.reverse:
+            n = -n
         self.turn(n * DEG_PER_STEP)
 
     def turn(self, deg):
@@ -716,8 +719,15 @@ class App(tk.Tk):
         self.offset_hz = 0                  # 本当のずらす量（無線機で 10 Hz 単位に変えたときなど、スライダーの目盛りと違うことがある）
         self.off_lbl = ttk.Label(f2, text="", font=big, width=10, anchor="e")
         self.off_lbl.grid(row=0, column=0, sticky="w", **pad)
+        # TX CLAR の ON/OFF。起動したときは OFF・0 Hz（無線機の電源を入れたときと同じ。v2.4.0）
+        self.clar_var = tk.BooleanVar(value=False)
+        # A・B それぞれの TX CLAR（ON/OFF と量）と、OFF にする前の量を設定ファイルに保存しておき、
+        # 次に接続したときに戻す（無線機の電源を切っても残る。v2.4.0 ユーザーが選んだ「案 1」）
+        self.saved_clar, self.vfo_prev = self.load_vfo_clar()
+        self.tw(ttk.Checkbutton(f2, variable=self.clar_var, command=self.clar_toggled),
+                "clar_chk").grid(row=0, column=1, sticky="w")
         self.tw(ttk.Checkbutton(f2, variable=self.x10_var, command=self.toggle_x10),
-                "x10").grid(row=0, column=1, sticky="w")
+                "x10").grid(row=0, column=2, sticky="w")
         self.scale = tk.Scale(f2, variable=self.off_var, orient="horizontal", length=420,
                               showvalue=False, command=lambda v: self.slider_moved())
         self.scale.grid(row=1, column=0, columnspan=3, padx=8)
@@ -726,10 +736,9 @@ class App(tk.Tk):
         self.scale.bind("<KeyRelease>", lambda ev: self.slider_released())
         self.dragging = set()
         self.set_scale_range()
-        # 初めて起動したときは +50 Hz、2 回目からは前に使った値
-        self.set_offset_value(self.settings.get("offset", DEFAULT_OFFSET))
+        # 起動したときは 0 Hz（無線機は電源を切るとずれを忘れて 0 になるので、それに合わせる。v2.4.0）
+        self.set_offset_value(0)
 
-        # ボタンは無い。接続すると自動で TX CLAR ON になり、つないでいる間はずっとずらしたままにする。
         self.tw(ttk.Label(f2, foreground="#666", wraplength=440), "offset_hint").grid(
             row=2, column=0, columnspan=3, sticky="w", padx=8, pady=(2, 6))
 
@@ -761,6 +770,10 @@ class App(tk.Tk):
             # 押すと、今の周波数をその単位で四捨五入する（例: 100 Hz → x.xxx.880 が x.xxx.900）
             ttk.Radiobutton(sf, text=t, value=v, variable=self.tune_step_var,
                             command=self.round_freq).pack(side="left", padx=2)
+        self.wheel_rev_var = tk.BooleanVar(value=bool(self.settings.get("wheel_reverse", False)))
+        self.knob.reverse = self.wheel_rev_var.get()
+        self.tw(ttk.Checkbutton(kf, variable=self.wheel_rev_var, command=self.wheel_rev_toggled),
+                "wheel_rev").pack(pady=(0, 2))
 
         self.clar_lbl = ttk.Label(f3, text="CLAR ---")
         self.clar_lbl.grid(row=1, column=0, columnspan=2, sticky="w", **pad)
@@ -771,7 +784,7 @@ class App(tk.Tk):
         self.last_freq_change = 0.0  # このソフトやログソフトが周波数を変えた時刻
         self.last_vfo = None         # 前に読んだときの VFO（"A"/"B"）。変わったら A/B ボタンが押された
         self.vfo_stale = False       # つまみを回している間に A/B が切り替わり、まだ新しい VFO を読んでいない
-        self.vfo_offset = {}         # VFO ごとに覚えている送信のずれ（Hz）。{"A": 50, "B": 120}
+        self.vfo_offset = {}         # VFO ごとに覚えている TX CLAR の ON/OFF と送信のずれ（Hz）。{"A": (True, 50), "B": (False, 0)}
         self.suspect_vfo = set()     # 切り替わりの最中に CF が効いたかもしれない VFO（読んだら覚えた値に戻す）
         self.last_cf_write = 0.0     # 周波数・ずれ（FA/FB/CF）を最後に送った時刻
         self.poll_count = 0
@@ -788,7 +801,7 @@ class App(tk.Tk):
         f4 = self.tw(ttk.LabelFrame(self), "f_cw")
         f4.grid(row=2, column=0, sticky="nsew", **pad)
         self.toggles = {}
-        mid = ("Yu Gothic UI", 12, "bold")
+        mid = ("Yu Gothic UI", 10, "bold")
 
         def toggle_row(row, code, name):
             self.tw(ttk.Label(f4, font=mid), name).grid(row=row, column=0, sticky="w", padx=(8, 2), pady=(8, 0))
@@ -929,7 +942,8 @@ class App(tk.Tk):
 
     def save_settings(self):
         data = {"port": self.port_var.get().split(" ")[0], "baud": int(self.baud_var.get()),
-                "offset": int(self.offset_hz), "x10": bool(self.x10_var.get()),
+                "x10": bool(self.x10_var.get()), "wheel_reverse": bool(self.wheel_rev_var.get()),
+                "vfo_clar": {v: list(x) for v, x in self.saved_clar.items()}, "vfo_prev": dict(self.vfo_prev),
                 "tune_step": int(self.tune_step_var.get()),
                 "relay_on": bool(self.relay_on_var.get()),
                 "relay_port": self.relay_port_var.get().split(" ")[0],
@@ -1355,7 +1369,7 @@ class App(tk.Tk):
                         changed = True
                         self.last_freq_change = time.monotonic()
                         try:
-                            self.radio.send(cmd + cmd_set_offset(self.offset_hz))
+                            self.radio.send(cmd + self.offset_after_freq())
                             self.last_cf_write = time.monotonic()
                             self.check_cf_vfo()  # 送っている最中に A/B が押されていたら、あとで戻す
                         except Exception as e:
@@ -1414,13 +1428,15 @@ class App(tk.Tk):
         self.save_settings()
         self.radio_on = True
         self.set_connected(True)
+        # A・B を覚えている状態に戻す。最初に読んだとき、覚えた値と違えば戻す（poll の「あやしい VFO」の仕組みを使う）。
+        # 使っていない方の VFO は、A/B ボタンで切り替えて初めて読んだときに戻す（CF は使っている VFO にしか効かないため）
+        self.vfo_offset = {v: self.saved_clar.get(v, (False, 0)) for v in "AB"}
+        self.suspect_vfo = {"A", "B"}
         self.poll()
         # 今の周波数の一番下の 0 でない桁に合わせて「1目盛り」を選ぶ（例: 7.008.715 → 1 Hz、7.008.700 → 100 Hz）
         if self.last_st:
             self.tune_step_var.set(step_for_freq(self.last_st["freq"]))
             self.step_freq = self.last_st["freq"]
-        # 起動して接続したら、すぐにスライダーの量で送信をずらす（TX CLAR ON）
-        self.apply()
         if self.relay_on_var.get():
             self.start_relay()
         return True
@@ -1476,7 +1492,74 @@ class App(tk.Tk):
         self.dragging.discard("OFF")
         self.offset_hz = int(self.off_var.get())
         self.update_off_label()
+        if self.offset_hz:
+            self.clar_var.set(True)  # OFF のときにスライダーを動かしたら TX CLAR ON にする
         self.apply()
+
+    def clar_toggled(self):
+        """TX CLAR のチェック。外したらスライダーも無線機も 0 Hz・OFF にする。付けたら外す前の量で ON（v2.4.0）。"""
+        if not self.clar_var.get():
+            self.remember_and_zero()
+        elif self.offset_hz == 0 and self.vfo_prev.get(self.cur_vfo()):
+            self.follow_radio_offset(self.vfo_prev[self.cur_vfo()])  # ±100 Hz を超えていれば ×10 の目盛りにもする
+        self.apply()
+
+    def remember_and_zero(self):
+        """今の量を覚えてから、スライダーを 0 にする（チェックを付け直したときに戻すため）。"""
+        if self.offset_hz and self.vfo_prev.get(self.cur_vfo()) != self.offset_hz:
+            self.vfo_prev[self.cur_vfo()] = self.offset_hz
+            self.save_settings()
+        self.set_offset_value(0)
+
+    def show_clar_state(self, on, hz):
+        """チェックとスライダーを、この状態にする（無線機には送らない）。"""
+        self.clar_var.set(bool(on))
+        if on:
+            self.follow_radio_offset(hz)
+        else:
+            self.set_offset_value(0)
+
+    def cur_vfo(self):
+        return self.radio.vfo if self.radio else (self.last_vfo or "A")
+
+    def remember_vfo(self, vfo, on, hz):
+        """この VFO の TX CLAR の状態を覚える。変わったら設定ファイルにも書く。"""
+        self.vfo_offset[vfo] = (bool(on), int(hz))
+        if self.saved_clar.get(vfo) != (bool(on), int(hz)):
+            self.saved_clar[vfo] = (bool(on), int(hz))
+            self.save_settings()
+
+    def load_vfo_clar(self):
+        clar, prev = {}, {}
+        for v in "AB":
+            try:
+                on, hz = self.settings.get("vfo_clar", {})[v]
+                if abs(int(hz)) <= MAX_OFFSET:
+                    clar[v] = (bool(on), int(hz))
+            except Exception:
+                pass
+            try:
+                hz = int(self.settings.get("vfo_prev", {})[v])
+                if 0 < abs(hz) <= MAX_OFFSET:
+                    prev[v] = hz
+            except Exception:
+                pass
+        return clar, prev
+
+    def wheel_rev_toggled(self):
+        self.knob.reverse = bool(self.wheel_rev_var.get())
+        self.save_settings()
+
+    def offset_after_freq(self):
+        """周波数を送るときに続けて送る命令。無線機は CAT で周波数を変えるとずれを 0 にするので、ON なら入れ直す。"""
+        return cmd_set_offset(self.offset_hz) if self.clar_var.get() else ""
+
+    def matches(self, st, on, hz):
+        """無線機の状態が、このソフトの思う状態（TX CLAR の ON/OFF とずれ）と同じか。OFF なら、ずらしていなければよい。"""
+        shifting = bool(st and st["tx_clar"] and not st["rx_clar"])
+        if not on:
+            return bool(st) and not shifting
+        return shifting and st["offset"] == hz
 
     def toggle_x10(self):
         """×10 を切り替えたら、ずれの量も 10 倍（または 1/10）にする。"""
@@ -1484,7 +1567,8 @@ class App(tk.Tk):
         v = v * 10 if self.x10_var.get() else v / 10
         self.set_scale_range()
         self.set_offset_value(v)
-        self.apply()
+        if self.clar_var.get():
+            self.apply()
 
     def follow_radio_offset(self, hz):
         """無線機の CLAR で変えたずれに、スライダーと表示を合わせる（無線機には送らない）。"""
@@ -1523,7 +1607,8 @@ class App(tk.Tk):
                 self.refresh_soon()
                 return
             before = self.radio.vfo
-            st = self.radio.apply_tx_offset(hz)
+            on = bool(self.clar_var.get())
+            st = self.radio.apply_tx_offset(hz) if on else self.radio.set_clar_off()
             self.last_cf_write = time.monotonic()
         except Exception as e:
             self.disconnect("m_lost", e=e)
@@ -1535,18 +1620,20 @@ class App(tk.Tk):
             self.vfo_stale = True
             self.refresh_soon()
             return
-        if not restored and st and st["tx_clar"] and st["offset"] == hz:
-            self.vfo_offset[before] = hz      # 人がスライダーで決めた値を、この VFO の値として覚える
+        ok = self.matches(st, on, hz)
+        if not restored and ok:
+            self.remember_vfo(before, on, hz)  # 人が決めた状態を、この VFO の状態として覚える
             self.suspect_vfo.discard(before)
         self.save_settings()
         self.show_status(st)
-        if st and st["tx_clar"] and st["offset"] == hz:
-            if restored:
-                self.say("m_restored", hz=hz)
-            else:
-                self.say("m_shifted", hz=hz)
-        else:
+        if not ok:
             self.say("m_mismatch")
+        elif not on:
+            self.say("m_clar_set_off")
+        elif restored:
+            self.say("m_restored", hz=hz)
+        else:
+            self.say("m_shifted", hz=hz)
 
     def sync_tx_shift(self, st):
         """無線機の送信のずれと、このソフトのずらす量をそろえる。
@@ -1556,18 +1643,22 @@ class App(tk.Tk):
         if not st or not self.radio or self.tuning_now() or "OFF" in self.dragging:
             return
         hz = self.offset_hz
-        if st["tx_clar"] and not st["rx_clar"] and st["offset"] == hz:
+        if self.matches(st, self.clar_var.get(), hz):
             return
         now = time.monotonic()
-        if now - self.last_freq_change < FREQ_CHANGE_WINDOW_S:
+        if self.clar_var.get() and now - self.last_freq_change < FREQ_CHANGE_WINDOW_S:
             if now - self.last_restore >= RESTORE_GAP_S:  # 直らないときに送り続けない
                 self.last_restore = now
                 self.apply(restored=True)
             return
         if st["tx_clar"] and not st["rx_clar"]:
+            self.clar_var.set(True)
             self.follow_radio_offset(st["offset"])
             self.say("m_follow", hz=st["offset"])
         else:
+            # 無線機で TX CLAR が OFF にされた（または RX CLAR が ON）→ チェックを外し、スライダーを 0 にする（無線機には送らない）
+            self.clar_var.set(False)
+            self.remember_and_zero()
             self.say("m_clar_off")
 
     # つまみ
@@ -1603,7 +1694,7 @@ class App(tk.Tk):
             # 無線機は CAT で周波数を変えると、ずれの値を 0 にする（TX CLAR の ON は残る。2026-12-04 実機）。
             # そこで周波数（B で運用中なら FB）とずれの値を 1 回にまとめて送り、間をできるだけ短くする。
             # ON は送り直さない（命令が 1 つ減り、A/B を押した瞬間と重なりにくい。外れていたら sync_tx_shift が戻す）（v2.3.1）
-            self.radio.send(cmd_set_freq(self.tune_target, self.radio.vfo) + cmd_set_offset(self.offset_hz))
+            self.radio.send(cmd_set_freq(self.tune_target, self.radio.vfo) + self.offset_after_freq())
             self.last_cf_write = time.monotonic()
             if self.check_cf_vfo():
                 return
@@ -1662,7 +1753,8 @@ class App(tk.Tk):
             self.no_answer = 0
             vfo = st.get("vfo")
             calm = time.monotonic() - self.last_cf_write >= SUSPECT_S   # 周波数・ずれを送ってから 2 秒たった
-            if vfo != self.last_vfo:
+            switched = vfo != self.last_vfo
+            if switched:
                 if self.last_vfo is not None:
                     # A/B ボタンで切り替わった。ずれは VFO ごとに無線機が覚えているので、このソフトの値で戻さず、
                     # 無線機の値に合わせる（直前につまみを回していても「無線機が外した」とは考えない）
@@ -1675,14 +1767,18 @@ class App(tk.Tk):
                 self.last_vfo = vfo
             self.vfo_stale = False
             want = self.vfo_offset.get(vfo)
+            if switched and want is not None:
+                # VFO が変わった（つないだ直後も）: 画面をこの VFO の覚えた状態にする。前の VFO の量を
+                # この VFO の「OFF にする前の量」と取り違えないように、無線機と比べる前にそろえる
+                self.show_clar_state(*want)
             if vfo in self.suspect_vfo:
                 # 切り替わりのころに送った CF が、この VFO に効いたかもしれない → 覚えておいた値と違えば戻す。
                 # 落ち着く（送ってから 2 秒）までは見張り続ける（無線機が遅れて外すことがあるため）
                 if calm or want is None:
                     self.suspect_vfo.discard(vfo)
-                if want is not None and not (st["tx_clar"] and not st["rx_clar"] and st["offset"] == want):
+                if want is not None and not self.matches(st, *want):
                     catlog(f"# {vfo} を {st['offset']} から覚えた値 {want} に戻す")
-                    self.follow_radio_offset(want)
+                    self.show_clar_state(*want)
                     self.apply(restored=True)
                     st = None
             if st:
@@ -1692,8 +1788,8 @@ class App(tk.Tk):
             # この VFO のずれを覚える（落ち着いていて、あやしくなく、無線機とこのソフトの値がそろっているときだけ）
             st = self.last_st
             if (calm and vfo not in self.suspect_vfo and st and st.get("vfo") == vfo
-                    and st["tx_clar"] and not st["rx_clar"] and st["offset"] == self.offset_hz):
-                self.vfo_offset[vfo] = self.offset_hz
+                    and self.matches(st, self.clar_var.get(), self.offset_hz)):
+                self.remember_vfo(vfo, bool(self.clar_var.get()), self.offset_hz)
             self.poll_count += 1
             if self.poll_count % CW_EVERY == 0:  # CW・パワー・フィルターは約 1 秒ごと（周波数の読み直しを速くするため）
                 try:
@@ -1981,7 +2077,7 @@ def selftest():
     assert r.relay("MD0;") == "MD03;"
     assert r.relay("AI;") == "AI0;" and r.relay("AI1;") == "" and "AI1;" not in fake.log
     assert snap(37, 10, 100) == 40 and snap(-12, 10, 100) == -10 and snap(250, 10, 100) == 100
-    assert snap(500, 100, 1000) == 500 and snap(5.0, 10, 100) in (0, 10) and snap("x", 10, 100) == 50
+    assert snap(500, 100, 1000) == 500 and snap(5.0, 10, 100) in (0, 10) and snap("x", 10, 100) == 0
     assert [step_for_freq(f) for f in (7008715, 7008710, 7008700, 7008000, 14000000)] == [1, 10, 100, 1000, 1000]
     assert round_to_step(7008715, 1) == 7008715
     # 電源: 切ると答えなくなり、ダミーの後の PS1; で入る

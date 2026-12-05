@@ -16,12 +16,16 @@ The screen can be switched between English and Japanese.
   The button is green while the radio is on and gray while it is off.
   If the radio is on when you close the program, it asks "Turn the radio off too?"
 - **Shift only the TX frequency (TX CLAR)**: a slider shifts the TX frequency by ±100 Hz (±1000 Hz with "×10").
-  TX CLAR is turned on automatically when you connect. This helps you avoid calling exactly on the other station's frequency.
+  This helps you avoid calling exactly on the other station's frequency. The "TX CLAR" check box turns it on and off
+  (unchecking sets 0 Hz and OFF; checking again restores the previous amount; moving the slider while OFF turns it on).
+  The state of VFO-A and VFO-B (on/off and amount) is remembered and restored the next time you connect, even after the radio is turned off
+  (the VFO not in use is restored when you switch to it with the A/B key).
   If you turn the CLAR knob on the radio, the screen follows it.
 - **RX frequency knob**: turn the big knob to change the RX frequency (VFO-B when you have switched to it with the A/B key, otherwise VFO-A). The step can be 1 Hz / 10 Hz / 100 Hz / 1 kHz.
   Pressing a step button rounds the current frequency to that step.
   After the frequency is changed elsewhere (e.g. with the radio's dial), the step that matches its lowest non-zero digit
   is chosen automatically the next time you turn the knob (e.g. 7.001.100 → 100 Hz).
+  Check "Reverse wheel" to reverse the direction of the mouse wheel.
 - **Keyer ON/OFF and Break-in ON/OFF**: one button each.
 - **CW speed** (4–60 WPM) and **RF power** (5–100 W, with 5/10/20/50/100 W buttons): sliders.
 - **Filter**: roofing filter (12 kHz / 3 kHz / 500 Hz / 300 Hz) and width. The width slider range follows the roofing filter.
@@ -45,7 +49,7 @@ Settings that are buried in the radio's menus (keyer, CW speed, break-in, RF pow
 3. For "COM port", choose the FTDX10's **Enhanced COM Port** (not the Standard COM Port).
 4. Set "Speed (bps)" to the same value as the radio's "CAT RATE" menu (usually 38400).
    If it is different, the program tries 4800 / 9600 / 19200 / 38400 when connecting.
-5. Press "Connect". When connected, TX is shifted by the slider amount (TX CLAR ON).
+5. Press "Connect". When connected, TX CLAR of the VFO is set back to its last state (0 Hz and OFF the first time).
    - If the radio is off, press "**Power ON**" at the top left. The radio turns on, and the program connects when it has started
      (leave the USB cable connected. The speed must match the radio's CAT RATE; once you have connected with "Connect",
      the right speed is remembered).
@@ -77,7 +81,7 @@ FTDX10 ──USB── this program ──COM20⇔COM21 (com0com)── logger
 - If the logger tries to turn on Auto Information (AI), this program blocks it so that replies do not get mixed up.
 
 ## Where data is stored
-- Settings (COM port, speed, offset, language, etc.) are saved in `cw_simple_settings.json` in the same folder as the exe.
+- Settings (COM port, speed, TX CLAR of VFO-A/B, reverse wheel, language, etc.) are saved in `cw_simple_settings.json` in the same folder as the exe.
 - The program talks only to the radio over USB (and to the virtual COM port when relaying). Nothing is sent to the internet.
 
 ## Run from source / build the exe
