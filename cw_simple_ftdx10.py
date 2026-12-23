@@ -30,8 +30,9 @@ try:
 except ImportError:  # selftest だけなら無くても動くようにする
     serial = None
 
-VERSION = "2.4.0"
+VERSION = "2.4.1"
 BAUDS = [38400, 19200, 9600, 4800]
+TUNE_STEPS = (1, 10, 100, 1000)  # つまみの「1目盛り」（Hz）
 MAX_OFFSET = 9990  # FTDX10 のクラリファイアは ±9.99 kHz
 POLL_MS = 500       # 周波数・モード・ずれを読み直す間隔（v2.3.0 で 1000 → 500。本体のダイヤルへの反応を速く）
 SUSPECT_S = 2.0     # 周波数・ずれを送ってからこの秒数のうちに A/B が切り替わったら、両方の VFO のずれを疑って覚えた値に戻す
@@ -58,7 +59,8 @@ POWER_RETRY_MS = 1500        # 電源を入れた後、接続を試す間隔
 POWER_PROBE_S = 0.1          # 待っている間、ID; の返事を待つ時間（短くして画面が止まらないように）
 POWER_OFF_CHECK_MS = 700     # PS0; を送ってから、切れたか（ID; に答えなくなったか）確かめるまで
 POWER_OFF_TRIES = 3          # 切れていなければ、この回数まで PS0; を送り直す
-NO_ANSWER_LIMIT = 6          # 0.5 秒ごとの読み直しで、続けてこの回数（約 3 秒）返事が無ければ「電源が切れた」と考えて切断する
+NO_ANSWER_LIMIT = 4          # 読み直し（0.5 秒ごと＋返事待ち 0.3 秒）で、続けてこの回数（約 3 秒）返事が無ければ「電源が切れた」と考えて切断する
+VS_GIVE_UP = 5               # 一度も VS に答えないまま、この回数続けて読めなければ「VS の無い無線機」と考えて聞くのをやめる
 POWER_WAIT_S = 15            # 電源を入れた後、この秒数つながらなければあきらめる
 
 # フィルター（CAT 説明書の SH・RF より）
@@ -282,6 +284,26 @@ def split_cmds(buf):
     return cmds, parts[-1].lstrip()
 
 
+def is_cat_cmd(cmd):
+    """中継で受けたものが CAT コマンドの形（英字 2 文字で始まる、ふつうの文字だけ）か。
+    ログソフトの機種の設定違いなどで来る文字化けは、無線機に渡さず捨てる（v2.4.1）。"""
+    return cmd.isascii() and cmd.isprintable() and cmd[:2].isalpha()
+
+
+def clean_settings(data):
+    """設定ファイルの中身がこわれていても起動できるように、おかしい値を取り除く（無ければ初めの値になる）。"""
+    if not isinstance(data, dict):
+        return {}
+    data = dict(data)
+    for key, ok in (("baud", BAUDS), ("tune_step", TUNE_STEPS)):
+        if data.get(key) not in ok:
+            data.pop(key, None)
+    for key in ("port", "relay_port"):
+        if not isinstance(data.get(key), str):
+            data.pop(key, None)
+    return data
+
+
 def parse_if(ans):
     """IF（VFO-A）・OI（VFO-B）の答え（28 文字）を読む。読めなければ None。"""
     if not ans or ans[:2] not in ("IF", "OI") or not ans.endswith(";") or len(ans) < 23:
@@ -323,6 +345,7 @@ class Radio:
         self.ser = port_obj
         self.vfo = "A"       # 今使っている VFO（A/B ボタンで B にすると "B"）
         self.vs_ok = True    # VS に答える無線機か（答えなければ聞くのをやめ、いつも A）
+        self.vs_miss = 0     # 一度も VS に答えないまま、続けて読めなかった回数
         self.vs_seen = False  # 一度でも VS に正しく答えたか（答えたことがあれば、乱れても聞くのをやめない）
 
     @classmethod
@@ -396,14 +419,19 @@ class Radio:
             v = self.ask_vs()
             if v:
                 self.vfo = v
+            elif v == "" and self.vs_seen:
+                # 返事がまったく無い（電源が切れたなど）。IF も聞くと待ち時間で画面が長く固まるので、ここでやめる（v2.4.1）
+                return None
             elif self.vs_seen:
                 # 前は VS に答えていた。A/B を押した直後などに一瞬「?;」が返ることがある（2026-12-03 の記録）。
                 # ここで聞くのをやめると、ずっと A しか表示しなくなる（2026-12-04 実機）→ 前の VFO のまま読む（v2.3.1）
                 catlog(f"# VS の答えが乱れた。前の VFO {self.vfo} のまま読む")
             else:
                 st = parse_if(self.query("IF;"))
-                if st:  # IF には答えるのに VS に答えない → この無線機には聞かない
-                    self.vs_ok, self.vfo = False, "A"
+                if st:  # IF には答えるのに VS に答えない
+                    # つないだ瞬間だけ乱れることもあるので、何回か続いたら「VS の無い無線機」と考えて聞くのをやめる（v2.4.1）
+                    self.vs_miss += 1
+                    self.vs_ok, self.vfo = self.vs_miss < VS_GIVE_UP, "A"
                     st["vfo"] = "A"
                 return st
         st = parse_if(self.query("OI;" if self.vfo == "B" else "IF;"))
@@ -422,13 +450,15 @@ class Radio:
         return False
 
     def ask_vs(self):
-        """VS で使っている VFO を聞く。"A"・"B"、答えが乱れたら None。A/B を押した直後は「?;」が返ることがあるので、
-        乱れたら少し待って 1 回だけ聞き直す（v2.3.1）。"""
+        """VS で使っている VFO を聞く。"A"・"B"、答えが乱れたら None、返事が無ければ ""。A/B を押した直後は「?;」が返ることがあるので、
+        乱れたら少し待って 1 回だけ聞き直す（v2.3.1）。返事が無いときは聞き直さない（v2.4.1）。"""
         for i in range(2):
             ans = self.query("VS;")
             if ans.startswith("VS") and len(ans) >= 4 and ans[2] in "01":
                 self.vs_seen = True
                 return "B" if ans[2] == "1" else "A"
+            if not ans:
+                return ""
             if i == 0:
                 time.sleep(0.05)
         return None
@@ -552,6 +582,7 @@ class Knob(tk.Canvas):
     右回り（時計回り）で on_step(+n)、左回りで on_step(-n) を呼ぶ。"""
 
     RIDGES = 48
+    DEAD = 0.15   # 中心からこの割合までは角度がふらつくので使わない
 
     def __init__(self, master, size, on_step, on_release=None):
         super().__init__(master, width=size, height=size, highlightthickness=0,
@@ -590,11 +621,15 @@ class Knob(tk.Canvas):
         x, y = c + math.cos(self.angle) * d, c + math.sin(self.angle) * d
         self.coords(self.dimple, x - dr, y - dr, x + dr, y + dr)
 
-    def _angle_at(self, e):
-        return math.atan2(e.y - self.c, e.x - self.c)
+    def _near_center(self, p, q):
+        """p から q へまっすぐ動かしたとき、中心のすぐ近くを通るか（中心からの座標）。"""
+        dx, dy = q[0] - p[0], q[1] - p[1]
+        d2 = dx * dx + dy * dy
+        t = max(0.0, min(1.0, -(p[0] * dx + p[1] * dy) / d2)) if d2 else 0.0
+        return math.hypot(p[0] + t * dx, p[1] + t * dy) < self.r * self.DEAD
 
     def press(self, e):
-        self.prev = self._angle_at(e)
+        self.prev = (e.x - self.c, e.y - self.c)
 
     def release(self, e):
         self.prev = None
@@ -602,15 +637,12 @@ class Knob(tk.Canvas):
             self.on_release()
 
     def drag(self, e):
-        if self.prev is None:
-            self.prev = self._angle_at(e)
+        old, self.prev = self.prev, (e.x - self.c, e.y - self.c)
+        # 中心を横切ると角度が急に反対側へ変わり、周波数が大きく飛ぶ。そこは回したことにしない（v2.4.1）
+        if old is None or self._near_center(old, self.prev):
             return
-        # 中心のすぐ近くは角度がふらつくので使わない
-        if math.hypot(e.x - self.c, e.y - self.c) < self.r * 0.15:
-            return
-        a = self._angle_at(e)
-        d = (a - self.prev + math.pi) % (2 * math.pi) - math.pi  # 画面は y が下向きなので + が時計回り
-        self.prev = a
+        a, b = (math.atan2(y, x) for x, y in (old, self.prev))
+        d = (b - a + math.pi) % (2 * math.pi) - math.pi  # 画面は y が下向きなので + が時計回り
         self.turn(math.degrees(d))
 
     reverse = False  # ホイールの向きを反転する（「ホイール反転」のチェック。v2.4.0）
@@ -691,6 +723,7 @@ class App(tk.Tk):
         self.port_var = tk.StringVar()
         self.port_box = ttk.Combobox(f1, textvariable=self.port_var, width=34, state="readonly")
         self.port_box.grid(row=0, column=1, sticky="w", **pad)
+        self.port_box.bind("<<ComboboxSelected>>", lambda e: self.keep_port("port", self.port_var))
         self.tw(ttk.Button(f1, width=8, command=self.refresh_ports), "refresh").grid(row=0, column=2, **pad)
         self.tw(ttk.Label(f1), "baud").grid(row=1, column=0, **pad)
         self.baud_var = tk.StringVar(value=str(self.settings.get("baud", 38400)))
@@ -705,7 +738,7 @@ class App(tk.Tk):
         self.relay_port_var = tk.StringVar()
         self.relay_box = ttk.Combobox(f1, textvariable=self.relay_port_var, width=34, state="readonly")
         self.relay_box.grid(row=2, column=1, sticky="w", **pad)
-        self.relay_box.bind("<<ComboboxSelected>>", lambda e: self.relay_changed())
+        self.relay_box.bind("<<ComboboxSelected>>", lambda e: self.relay_port_selected())
         self.relay_lbl = ttk.Label(f1, text="", width=9)
         self.relay_lbl.grid(row=2, column=2, **pad)
         self.tw(ttk.Label(f1, foreground="#666"), "relay_hint").grid(row=3, column=0, columnspan=3,
@@ -731,10 +764,9 @@ class App(tk.Tk):
         self.scale = tk.Scale(f2, variable=self.off_var, orient="horizontal", length=420,
                               showvalue=False, command=lambda v: self.slider_moved())
         self.scale.grid(row=1, column=0, columnspan=3, padx=8)
-        self.scale.bind("<ButtonPress-1>", lambda ev: self.dragging.add("OFF"))
-        self.scale.bind("<ButtonRelease-1>", lambda ev: self.slider_released())
-        self.scale.bind("<KeyRelease>", lambda ev: self.slider_released())
-        self.dragging = set()
+        self.dragging = set()   # 今、人が動かしているスライダー
+        self.slide = {}         # そのスライダーの {"start": 触る前の値, "moved": 動かしたか, "key": キーボードか}
+        self.bind_slider(self.scale, self.off_var, "OFF", self.slider_released)
         self.set_scale_range()
         # 起動したときは 0 Hz（無線機は電源を切るとずれを忘れて 0 になるので、それに合わせる。v2.4.0）
         self.set_offset_value(0)
@@ -935,24 +967,31 @@ class App(tk.Tk):
         for path in (SETTINGS_PATH, OLD_SETTINGS_PATH):  # 新しい名前が無ければ v1.x の設定を引き継ぐ
             try:
                 with open(path, encoding="utf-8") as f:
-                    return json.load(f)
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    return clean_settings(data)
             except Exception:
                 pass
         return {}
 
     def save_settings(self):
-        data = {"port": self.port_var.get().split(" ")[0], "baud": int(self.baud_var.get()),
+        # ポートは画面の値ではなく、人が選んだ（つないだ）ものを書く。無いときに代わりに出した別のポートで上書きしない（v2.4.1）
+        data = {"port": self.settings.get("port", ""), "baud": int(self.baud_var.get()),
                 "x10": bool(self.x10_var.get()), "wheel_reverse": bool(self.wheel_rev_var.get()),
                 "vfo_clar": {v: list(x) for v, x in self.saved_clar.items()}, "vfo_prev": dict(self.vfo_prev),
                 "tune_step": int(self.tune_step_var.get()),
                 "relay_on": bool(self.relay_on_var.get()),
-                "relay_port": self.relay_port_var.get().split(" ")[0],
+                "relay_port": self.settings.get("relay_port", ""),
                 "lang": self.lang}
         try:
             with open(SETTINGS_PATH, "w", encoding="utf-8") as f:
                 json.dump(data, f, ensure_ascii=False)
         except Exception:
             pass
+
+    def keep_port(self, key, var):
+        """人が選んだ（つないだ）COM ポートを覚える。「更新」や次の起動では、これを選ぶ。"""
+        self.settings[key] = var.get().split(" ")[0]
 
     def refresh_ports(self):
         items = list_serial_ports()
@@ -1158,17 +1197,48 @@ class App(tk.Tk):
 
     # ---------------- CW・送信パワー
     def make_scale(self, parent, var, lo, hi, step, code, on_move):
+        def moved(_):
+            self.slide_moved(code, var)
+            on_move()
+
         s = tk.Scale(parent, variable=var, orient="horizontal", length=250, from_=lo, to=hi,
-                     resolution=step, showvalue=False, tickinterval=0,
-                     command=lambda v: on_move())
+                     resolution=step, showvalue=False, tickinterval=0, command=moved)
         s.on_move = on_move
-        s.bind("<ButtonPress-1>", lambda e: self.dragging.add(code))
-        s.bind("<ButtonRelease-1>", lambda e: self.scale_released(code))
-        s.bind("<KeyRelease>", lambda e: self.scale_released(code))
+        self.bind_slider(s, var, code, lambda: self.scale_released(code))
         return s
 
-    def scale_released(self, code):
+    # スライダーは、値を実際に動かしたときだけ無線機に送る。触れただけ・Tab キーで移ってきただけでは送らない
+    # （目盛りに合わない無線機の値 +35 Hz や、幅の「標準」が変わってしまうため。v2.4.1）
+    def bind_slider(self, scale, var, code, on_done):
+        scale.bind("<ButtonPress-1>", lambda e: self.slide_begin(code, var, False))
+        scale.bind("<ButtonRelease-1>", lambda e: self.slide_end(code, var, False, on_done))
+        scale.bind("<KeyPress>", lambda e: self.slide_begin(code, var, True))
+        scale.bind("<KeyRelease>", lambda e: self.slide_end(code, var, True, on_done))
+        scale.bind("<FocusOut>", lambda e: self.slide_end(code, var, True, on_done))
+
+    def slide_begin(self, code, var, key):
+        if code not in self.slide:  # キーを押し続けると何度も来る
+            self.slide[code] = {"start": var.get(), "moved": False, "key": key}
+            self.dragging.add(code)
+
+    def slide_moved(self, code, var):
+        """動かしている最中に呼ばれる。触る前の値から動いたことがあれば True。"""
+        s = self.slide.get(code)
+        if s and var.get() != s["start"]:
+            s["moved"] = True
+        return bool(s and s["moved"])
+
+    def slide_end(self, code, var, key, on_done):
+        s = self.slide.get(code)
+        if not s or s["key"] != key:
+            return
+        moved = self.slide_moved(code, var)
+        del self.slide[code]
         self.dragging.discard(code)
+        if moved:
+            on_done()
+
+    def scale_released(self, code):
         if code == "KS":
             self.send_setting(f"KS{self.wpm_var.get():03d};", "m_wpm", v=self.wpm_var.get())
         elif code == "PC":
@@ -1218,7 +1288,7 @@ class App(tk.Tk):
     def round_freq(self):
         """「1目盛り」を押したら、今の周波数をその単位で四捨五入して無線機に送る。"""
         self.save_settings()
-        if not self.radio or not self.last_st:
+        if not self.radio or not self.last_st or self.vfo_stale:  # A/B が変わった直後は、前の VFO の周波数を送らない
             return
         step = self.tune_step_var.get()
         base = self.tune_target if self.tune_target is not None else self.last_st["freq"]
@@ -1229,8 +1299,8 @@ class App(tk.Tk):
         self.tune_target = new
         self.last_tune = time.monotonic()
         self.show_status(dict(self.last_st, freq=new), keep=True)
-        self.flush_tune()
-        self.say("m_round", step=step, a=fmt_freq(base), b=fmt_freq(new))
+        if self.flush_tune():  # 送れなかったとき（通信が切れたなど）は、そのお知らせを上書きしない
+            self.say("m_round", step=step, a=fmt_freq(base), b=fmt_freq(new))
 
     def set_power(self, w):
         self.pwr_var.set(w)
@@ -1306,7 +1376,13 @@ class App(tk.Tk):
                 self.update_width_label()
 
     # ---------------- 中継（仮想 COM）
+    def relay_port_selected(self):
+        self.keep_port("relay_port", self.relay_port_var)
+        self.relay_changed()
+
     def relay_changed(self):
+        if self.relay_on_var.get():
+            self.keep_port("relay_port", self.relay_port_var)
         self.save_settings()
         self.stop_relay()
         if self.radio and self.relay_on_var.get():
@@ -1363,6 +1439,8 @@ class App(tk.Tk):
                 cmds, self.relay_buf = split_cmds(self.relay_buf)
                 self.relay_buf = self.relay_buf[-64:]  # ; が来ないごみは捨てる
                 for cmd in cmds:
+                    if not is_cat_cmd(cmd):
+                        continue
                     if not is_read_cmd(cmd) and cmd[:2].upper() in FREQ_CHANGE_CODES:
                         # ログソフトが周波数を変えた: 無線機はずれの値を 0 にするので、ずれの値を同じ 1 回で送り直す
                         # （TX CLAR の ON は残るので送らない。v2.3.1）
@@ -1382,7 +1460,7 @@ class App(tk.Tk):
                         self.disconnect("m_lost", e=e)
                         return
                     if ans:
-                        self.relay_ser.write(ans.encode("ascii"))
+                        self.relay_ser.write(ans.encode("ascii", "replace"))
                     elif not is_read_cmd(cmd):
                         changed = True
         except Exception as e:
@@ -1422,6 +1500,7 @@ class App(tk.Tk):
                 messagebox.showerror(self.t("app_name"), self.t("e_conn_fail", port=port, info=info))
             return False
         self.radio = r
+        self.keep_port("port", self.port_var)
         self.baud_var.set(str(baud))
         note = "" if info == "ID0761;" else self.t("note_not_ftdx10", info=info)
         self.say("m_connected", port=port, baud=baud, note=note)
@@ -1433,6 +1512,8 @@ class App(tk.Tk):
         self.vfo_offset = {v: self.saved_clar.get(v, (False, 0)) for v in "AB"}
         self.suspect_vfo = {"A", "B"}
         self.poll()
+        if not self.radio:  # 最初の読み取りで通信が切れた。中継を始めない（お知らせは disconnect が出している）
+            return False
         # 今の周波数の一番下の 0 でない桁に合わせて「1目盛り」を選ぶ（例: 7.008.715 → 1 Hz、7.008.700 → 100 Hz）
         if self.last_st:
             self.tune_step_var.set(step_for_freq(self.last_st["freq"]))
@@ -1484,12 +1565,11 @@ class App(tk.Tk):
     def slider_moved(self):
         # 人が動かしているときだけ、スライダーの値をずらす量にする
         # （無線機に合わせてスライダーを動かしたときは、本当の値を目盛りで丸めないように）
-        if "OFF" in self.dragging:
+        if self.slide_moved("OFF", self.off_var):
             self.offset_hz = int(self.off_var.get())
             self.update_off_label()
 
     def slider_released(self):
-        self.dragging.discard("OFF")
         self.offset_hz = int(self.off_var.get())
         self.update_off_label()
         if self.offset_hz:
@@ -1679,9 +1759,10 @@ class App(tk.Tk):
             self.tune_job = self.after(TUNE_SEND_MS, self.flush_tune)
 
     def flush_tune(self):
+        """つまみの周波数を無線機に送る。送れたら True。"""
         self.tune_job = None
         if not self.radio or self.tune_target is None:
-            return
+            return False
         try:
             if self.radio.vfo_changed():
                 # 回している間に A/B ボタンが押された。前の VFO の周波数を新しい VFO に送らず、ずれも上書きしない。
@@ -1690,19 +1771,20 @@ class App(tk.Tk):
                 self.last_tune = 0.0
                 self.vfo_stale = True
                 self.refresh_soon()
-                return
+                return False
             # 無線機は CAT で周波数を変えると、ずれの値を 0 にする（TX CLAR の ON は残る。2026-12-04 実機）。
             # そこで周波数（B で運用中なら FB）とずれの値を 1 回にまとめて送り、間をできるだけ短くする。
             # ON は送り直さない（命令が 1 つ減り、A/B を押した瞬間と重なりにくい。外れていたら sync_tx_shift が戻す）（v2.3.1）
             self.radio.send(cmd_set_freq(self.tune_target, self.radio.vfo) + self.offset_after_freq())
             self.last_cf_write = time.monotonic()
             if self.check_cf_vfo():
-                return
+                return False
         except Exception as e:
             self.disconnect("m_lost", e=e)
-            return
+            return False
         self.step_freq = self.tune_target
         self.last_tune = self.last_freq_change = time.monotonic()
+        return True
 
     def check_cf_vfo(self):
         """ずれ（CF）を送った後に、送っている最中に A/B が押されなかったか VS で確かめる。
@@ -2017,10 +2099,12 @@ def selftest():
     assert not r.vfo_changed() and r.vs_ok   # 乱れている間は「変わった」と言わない
     st = r.status()
     assert st["vfo"] == "A" and st["freq"] == 14074000 and r.vs_ok, st
-    # VS に答えない無線機: いつも A を読み、VS は 1 回しか聞かない
+    # VS に答えない無線機: いつも A を読み、VS は何回か聞いてやめる
     fake.has_vs, fake.vfo = False, "1"
     r2 = Radio(fake)
-    assert r2.status()["freq"] == 14074000 and not r2.vs_ok
+    for i in range(VS_GIVE_UP):
+        assert r2.vs_ok and r2.status()["freq"] == 14074000
+    assert not r2.vs_ok
     n = fake.log.count("VS;")
     assert r2.status()["vfo"] == "A" and fake.log.count("VS;") == n
     fake.has_vs, fake.vfo = True, "0"
@@ -2094,7 +2178,171 @@ def selftest():
         assert len(pair) == 2 and all(pair), key
         names = [sorted({f[1] for f in string.Formatter().parse(s) if f[1]}) for s in pair]
         assert names[0] == names[1], key
+    # つないだ瞬間だけ VS が乱れても、次に読めたら B が分かる（v2.4.1）
+    fake.vfo, fake.vs_glitch = "1", 2
+    r3 = Radio(fake)
+    assert r3.status()["vfo"] == "A" and r3.status()["vfo"] == "B"
+    # 返事がまったく無いときは、VS を 1 回聞くだけでやめる（画面が長く固まらないように。v2.4.1）
+    fake.power, n = False, len(fake.log)
+    assert r3.status() is None and fake.log[n:] == ["VS;"]
+    # 中継の文字化け・こわれた設定（v2.4.1）
+    assert is_cat_cmd("FA;") and is_cat_cmd("EX010101;")
+    assert not any(is_cat_cmd(c) for c in ("\ufffd\ufffdFA;", "\x00A;", "?;", ";"))
+    assert clean_settings([]) == {} and clean_settings({"baud": "x", "tune_step": None, "port": 3, "x10": True}) == {"x10": True}
+    assert clean_settings({"baud": 9600, "tune_step": 100, "port": "COM5"}) == {"baud": 9600, "tune_step": 100, "port": "COM5"}
+    selftest_gui()
     print("selftest OK")
+
+
+class FakePort:
+    """中継のテスト用の、にせの仮想 COM。"""
+
+    def __init__(self, data=b""):
+        self.data, self.sent, self.closed = data, b"", False
+
+    in_waiting = property(lambda self: len(self.data))
+
+    def read(self, n):
+        d, self.data = self.data, b""
+        return d
+
+    def write(self, data):
+        self.sent += data
+
+    def open(self):
+        pass
+
+    def close(self):
+        self.closed = True
+
+
+def selftest_gui():
+    """画面を隠して動かし、にせ無線機につないで確かめる（v2.4.1）。設定は一時フォルダに書き、本物の設定にはさわらない。"""
+    import tempfile
+    from types import SimpleNamespace
+    from unittest import mock
+    ports = ["COM3  Enhanced COM Port", "COM5  other", "COM20  com0com"]
+    boxes = mock.Mock()
+    with tempfile.TemporaryDirectory() as d, mock.patch.multiple(
+            sys.modules[__name__], SETTINGS_PATH=os.path.join(d, "s.json"), OLD_SETTINGS_PATH=os.path.join(d, "old.json"),
+            list_serial_ports=lambda: list(ports), messagebox=boxes):
+
+        def start(settings=None):
+            with open(SETTINGS_PATH, "w", encoding="utf-8") as f:
+                json.dump({} if settings is None else settings, f)
+            app = App()
+            app.withdraw()
+
+            def fail(exc, val, tb):  # after やボタンの中のエラーを、だまって捨てない
+                errors.append(val)
+            app.report_callback_exception = fail
+            app.update()
+            return app
+
+        def saved():
+            with open(SETTINGS_PATH, encoding="utf-8") as f:
+                return json.load(f)
+
+        def broken(*a):
+            raise OSError("gone")
+
+        errors, fake = [], FakeFTDX10()
+        with mock.patch.object(Radio, "open", lambda port, baud, timeout=0.3: Radio(fake)):
+            # こわれた設定でも起動でき、保存もできる
+            for bad in ([], {"baud": "x"}, {"tune_step": None, "vfo_clar": 5}):
+                a = start(bad)
+                a.finish_close()
+                assert saved()["baud"] == 38400 and saved()["tune_step"] == 10
+            # 保存したポートが無いとき、代わりに出したポートで上書きしない。あとで見つかれば、それを選ぶ
+            a = start({"port": "COM9"})
+            assert a.port_var.get() == ports[0]
+            ports.append("COM9  back")
+            a.refresh_ports()
+            assert a.port_var.get() == "COM9  back"
+            ports.pop()
+            a.finish_close()
+            assert saved()["port"] == "COM9"
+            # 選んだポートは「更新」を押しても残る
+            a = start({"port": "COM3"})
+            a.port_var.set(ports[1])
+            a.port_box.event_generate("<<ComboboxSelected>>")
+            a.refresh_ports()
+            assert a.port_var.get() == ports[1]
+
+            # つまみ: 中心を横切っても飛ばない（ゆっくりでも速くても）。ふつうに回せば進む
+            k, got = a.knob, []
+            k.on_step = got.append
+
+            def drag(points):
+                k.prev, k.acc = None, 0.0
+                got.clear()
+                for i, (x, y) in enumerate(points):
+                    (k.drag if i else k.press)(SimpleNamespace(x=k.c + x, y=k.c + y))
+                return sum(got)
+            assert drag([(x, 1) for x in range(60, -61, -5)]) == 0 and drag([(60, 1), (-60, 1)]) == 0
+            circle = [(80 * math.cos(math.radians(t)), 80 * math.sin(math.radians(t))) for t in range(0, 96, 5)]
+            assert drag(circle) == 9 and drag(circle[::-1]) == -9
+            k.on_step = a.on_knob
+
+            # スライダー: 触れただけ・Tab キーで来ただけでは送らない。動かしたら送る
+            assert a.connect() and saved()["port"] == "COM5"
+            fake.offset, fake.tx, fake.width = 35, True, 0
+            a.poll()
+            a.poll()
+            assert a.offset_hz == 35 and a.width_default
+            fake.log.clear()
+            for code, var, done in (("OFF", a.off_var, a.slider_released), ("SH", a.width_var, lambda: a.scale_released("SH"))):
+                for key in (False, True):
+                    a.slide_begin(code, var, key)
+                    a.slide_end(code, var, key, done)
+                a.slide_end(code, var, True, done)  # Tab で移ってきたとき（押したのは前の部品）
+            assert not fake.log and not a.dragging and fake.offset == 35 and a.offset_hz == 35 and a.width_default
+            a.slide_begin("OFF", a.off_var, False)
+            a.off_var.set(70)
+            a.slider_moved()
+            assert a.offset_hz == 70
+            a.slide_end("OFF", a.off_var, False, a.slider_released)
+            assert fake.offset == 70 and fake.tx
+            a.slide_begin("SH", a.width_var, True)
+            a.width_var.set(5)
+            a.slide_end("SH", a.width_var, True, lambda: a.scale_released("SH"))
+            assert fake.width == 5 and not a.width_default
+            a.set_power(20)
+            assert fake.vals["PC"] == "020"
+
+            # 中継: 文字化けは捨てて、接続も中継も続ける
+            a.relay_ser = FakePort(b"\xfe\xfe\x94\xe0\x03\xfd;FA;")
+            a.relay_loop()
+            assert a.radio and a.relay_ser.sent == f"FA{fake.freq:09d};".encode()
+            a.stop_relay()
+
+            # 四捨五入: 送れたらお知らせ。通信が切れたときは「切れました」を残す
+            for ok in (True, False):
+                a.last_st = dict(a.last_st, freq=7041234)
+                a.tune_target = None
+                a.tune_step_var.set(100)
+                if not ok:
+                    a.radio.send = broken
+                a.round_freq()
+                assert a.last_msg[0] == ("m_round" if ok else "m_lost") and bool(a.radio) == ok
+            assert fake.freq == 7041200
+
+            # 返事が無くなったら、決めた回数で切断する
+            assert a.connect()
+            fake.power = False
+            for i in range(NO_ANSWER_LIMIT):
+                assert a.radio
+                a.poll()
+            assert not a.radio and a.last_msg[0] == "m_no_answer"
+            fake.power = True
+
+            # つないだ直後に通信が切れたら、中継を始めない
+            a.relay_on_var.set(True)
+            a.relay_port_var.set(ports[2])
+            with mock.patch.object(Radio, "status", broken), mock.patch.object(a, "start_relay") as relay:
+                assert not a.connect() and not a.radio and not relay.called
+            a.finish_close()
+        assert not errors, errors
 
 
 if __name__ == "__main__":
