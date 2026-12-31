@@ -26,6 +26,11 @@ The screen can be switched between English and Japanese.
   After the frequency is changed elsewhere (e.g. with the radio's dial), the step that matches its lowest non-zero digit
   is chosen automatically the next time you turn the knob (e.g. 7.001.100 → 100 Hz).
   Check "Reverse wheel" to reverse the direction of the mouse wheel.
+- **Type or paste a frequency**: click the RX digits and they become an input box. Type or paste a frequency and press Enter to go there (Esc to cancel).
+  You can also right-click the digits and choose "Paste". This is handy for a frequency copied from a list such as POTA spots.
+  `7012.5` (kHz) and `7.0125` (MHz) are both understood. The mode does not change.
+- **Band** (1.8–50 MHz): one button each. The frequency and mode become the ones the radio remembers for that band. The button of the current band is green.
+- **Mode (CW-L / CW-U)**: one button each, e.g. to return to CW after FT8. Starting the program or connecting does not change the mode.
 - **Keyer ON/OFF and Break-in ON/OFF**: one button each.
 - **CW speed** (4–60 WPM) and **RF power** (5–100 W, with 5/10/20/50/100 W buttons): sliders.
 - **Filter**: roofing filter (12 kHz / 3 kHz / 500 Hz / 300 Hz) and width. The width slider range follows the roofing filter.
