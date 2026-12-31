@@ -34,6 +34,7 @@ The screen can be switched between English and Japanese.
 - **Keyer ON/OFF and Break-in ON/OFF**: one button each.
 - **CW speed** (4–60 WPM) and **RF power** (5–100 W, with 5/10/20/50/100 W buttons): sliders.
 - **Filter**: roofing filter (12 kHz / 3 kHz / 500 Hz / 300 Hz) and width. The width slider range follows the roofing filter.
+- **Use together with WSJT-X (FT8)**: with rigctld, which comes with WSJT-X, both WSJT-X and this program can use the radio at the same time (see "Use together with WSJT-X" below).
 - **Relay for logging software**: with com0com (virtual COM ports), a logger such as CTESTWIN can use the same radio through this program (see "Relay for logging software" below).
 
 Settings that are buried in the radio's menus (keyer, CW speed, break-in, RF power) are always on the screen in front of you.
@@ -61,6 +62,32 @@ Settings that are buried in the radio's menus (keyer, CW speed, break-in, RF pow
    - "**Power OFF**" turns the radio off after a confirmation. "Disconnect" alone does not turn it off.
 6. Use the button at the top right ("日本語" / "English") to switch the language.
 
+## Use together with WSJT-X (optional)
+You can go back and forth between FT8 and CW without closing either program.
+**rigctld** (Hamlib), which comes with WSJT-X, holds the radio's COM port, and both WSJT-X and this program connect to rigctld.
+
+```
+FTDX10 ──USB── rigctld ──(inside the PC, 127.0.0.1:4532)──┬─ WSJT-X
+                                                          └─ this program
+```
+
+1. **Start rigctld first.** Close WSJT-X and this program, run the following in PowerShell, and leave the window open.
+   Change `COM7` to your Enhanced COM Port and `38400` to the radio's "CAT RATE" (`1042` is the number for the FTDX10).
+   If WSJT-X is installed elsewhere, change the path too.
+
+```powershell
+& "C:\WSJT\wsjtx\bin\rigctld-wsjtx.exe" -m 1042 -r COM7 -s 38400 -T 127.0.0.1
+```
+
+2. **This program**: choose **rigctld** at the end of the "COM port" list and press "Connect".
+3. **WSJT-X**: in Settings → Radio, set Rig to **Hamlib NET rigctl**, Network Server to `127.0.0.1:4532`, and PTT Method to CAT (only once).
+
+- **Uncheck "TX CLAR" before transmitting FT8.** Otherwise your TX frequency is shifted.
+- Change the frequency or mode in one program at a time. If both change it, the last one wins.
+- The knob may respond a little late while WSJT-X is talking to the radio.
+- Via rigctld, "Power ON" takes about 20 seconds until it is connected.
+- `-T 127.0.0.1` keeps other computers from connecting to rigctld. Do not remove it.
+
 ## Relay for logging software (optional)
 A COM port can be opened by only one program, so to use a logger (such as CTESTWIN) at the same time,
 this program sits in the middle and passes the logger's commands to the radio.
@@ -87,7 +114,7 @@ FTDX10 ──USB── this program ──COM20⇔COM21 (com0com)── logger
 
 ## Where data is stored
 - Settings (COM port, speed, TX CLAR of VFO-A/B, reverse wheel, language, etc.) are saved in `cw_simple_settings.json` in the same folder as the exe.
-- The program talks only to the radio over USB (and to the virtual COM port when relaying). Nothing is sent to the internet.
+- The program talks only to the radio over USB (and to the virtual COM port when relaying, or to rigctld on the same PC when "rigctld" is chosen). Nothing is sent to the internet.
 
 ## Run from source / build the exe
 Python 3 is required.
