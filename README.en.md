@@ -76,16 +76,19 @@ FTDX10 ──USB── rigctld ──(inside the PC, 127.0.0.1:4532)──┬─
    If WSJT-X is installed elsewhere, change the path too.
 
 ```powershell
-& "C:\WSJT\wsjtx\bin\rigctld-wsjtx.exe" -m 1042 -r COM7 -s 38400 -T 127.0.0.1
+& "C:\WSJT\wsjtx\bin\rigctld-wsjtx.exe" -m 1042 -r COM7 -s 38400 -T 127.0.0.1 -t 4532
 ```
 
-2. **This program**: choose **rigctld** at the end of the "COM port" list and press "Connect".
+2. **This program**: choose **rigctld 4532** near the end of the "COM port" list and press "Connect".
+   A running rigctld is listed with its port number, like "rigctld 4532  (running)". If it is not there, press "Refresh", or choose "Enter a rigctld port…" and type the `-t` number.
 3. **WSJT-X**: in Settings → Radio, set Rig to **Hamlib NET rigctl**, Network Server to `127.0.0.1:4532`, and PTT Method to CAT (only once).
 
 - **Uncheck "TX CLAR" before transmitting FT8.** Otherwise your TX frequency is shifted.
 - Change the frequency or mode in one program at a time. If both change it, the last one wins.
 - The knob may respond a little late while WSJT-X is talking to the radio.
-- Via rigctld, "Power ON" takes about 20 seconds until it is connected.
+- When you press "Power ON" via rigctld, the program first checks that the radio is off, then **closes rigctld for a moment**, sends "power on" straight to the radio, and reopens rigctld with the same settings once the radio has started (the black window closes and reopens minimized). It takes about 10–20 seconds until it is connected.
+  If WSJT-X shows an error at that time, press "Retry" after the radio is on. If the radio is already on, rigctld is not closed.
+- `-t 4532` is the rigctld port number. If you use another number, set the same one in this program and WSJT-X.
 - `-T 127.0.0.1` keeps other computers from connecting to rigctld. Do not remove it.
 
 ## Relay for logging software (optional)

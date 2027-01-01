@@ -16,17 +16,22 @@ CW スピード・RF パワー、フィルター、ログソフト用の中継�
   （予備）RU/RD/RT/XT … CF が効かなかったときに使う
 """
 
+import atexit
+import ctypes
 import json
 import math
 import os
 import re
+import select
 import socket
+import subprocess
 import sys
+import threading
 import time
 import tkinter as tk
 import unicodedata
 from decimal import Decimal, ROUND_HALF_UP
-from tkinter import ttk, messagebox
+from tkinter import ttk, messagebox, simpledialog
 
 try:
     import serial
@@ -34,12 +39,17 @@ try:
 except ImportError:  # selftest だけなら無くても動くようにする
     serial = None
 
-VERSION = "2.10.0"
+VERSION = "2.11.0"
 # rigctld（Hamlib。WSJT-X に付いている rigctld-wsjtx.exe）経由でつなぐとき（v2.10.0）。無線機の COM ポートは rigctld が持ち、
 # このソフトと WSJT-X（無線機「Hamlib NET rigctl」）が、パソコンの中の TCP で同時に使う
 RIGCTLD = "rigctld"               # 「COM ポート」の一覧と設定ファイルでの名前
 RIGCTLD_ADDR = ("127.0.0.1", 4532)
 RIGCTLD_TIMEOUT_S = 1.0           # 返事を待つ時間。WSJT-X の命令の順番待ちがあるので、直接つなぐとき（0.3 秒）より長くする
+RIGCTLD_OFF_CHECK_S = 3.0         # 電源を入れる前に、切れているか確かめる時間。入っていれば WSJT-X が動いていても 1 秒以内に答える
+RIGCTLD_POWER_ASK_S = 40          # rigctld に頼んだ「電源を入れる」の答えを待つ最長（Hamlib は 12～21 秒かかる）
+RIGCTLD_MODEL = 1042              # Hamlib の機種番号（一覧には、この機種の rigctld だけを出す）
+RIGCTLD_STOP_CODE = 77            # 電源を入れるために rigctld を閉じるときの終了コード（rigctld_FTDX10.bat が見て、窓を閉じる）
+RIGCTLD_BOOT_WAIT_S = 25          # 直接電源を入れてから、無線機の返事を待つ最長
 RIGCTLD_POWER_WAIT_S = 45         # 電源を入れた後に待つ秒数。rigctld は電源を入れる命令に 10 秒くらいかかる
 BAUDS = [38400, 19200, 9600, 4800]
 TUNE_STEPS = (1, 10, 100, 1000)  # つまみの「1目盛り」（Hz）
@@ -134,6 +144,11 @@ TEXTS = {
                      "The radio was already on, so it was connected."),
     "m_power_off": ("無線機の電源を切りました。", "The radio was turned off."),
     "m_powering_on": ("{port} から無線機の電源を入れています…", "Turning the radio on via {port}..."),
+    "m_rigctld_restart": ("rigctld をいったん閉じて、無線機の電源を入れています。入ったら開き直します…",
+                          "Closing rigctld for a moment to turn the radio on. It will be reopened…"),
+    "rigctld_running": ("（動いています）", "(running)"),
+    "rigctld_enter": ("rigctld の番号を入れる…", "Enter a rigctld port…"),
+    "q_rigctld_tcp": ("rigctld のポート番号（-t の数字）:", "rigctld port number (the -t value):"),
     "m_power_wait": ("無線機が立ち上がるのを待っています…（{n} 秒）", "Waiting for the radio to start... ({n} s)"),
     "m_power_on_fail": ("電源を入れる命令を送りましたが、無線機の返事がありません。\n"
                         "無線機の電源が切れていると USB の COM ポートが使えない場合や、速さ（bps）が無線機の CAT RATE と違う場合があります。"
@@ -373,6 +388,9 @@ def clean_settings(data):
     for key in ("port", "relay_port"):
         if not isinstance(data.get(key), str):
             data.pop(key, None)
+    tcp = data.get("rigctld_tcp")
+    if type(tcp) is not int or not 0 < tcp < 65536:
+        data.pop("rigctld_tcp", None)
     return data
 
 
@@ -411,6 +429,112 @@ def fmt_freq(hz):
 
 
 # ---------------------------------------------------------------- 無線機との通信
+
+def parse_rigctlds(text):
+    """動いている rigctld の一覧（1 行に「プロセス番号 TAB 実行ファイル TAB 起動の命令」）を読む"""
+    found = []
+    for line in text.splitlines():
+        pid, _, rest = line.partition("\t")
+        exe, _, cmd = rest.partition("\t")
+        if not pid.strip().isdigit() or not cmd:
+            continue
+        opt = lambda short, long: re.search(rf'\s(?:-{short}\s*|--{long}[= ])"?(?:\\\\\.\\)?([\w.:]+)', cmd)
+        tcp, com, baud, model = opt("t", "port"), opt("r", "rig-file"), opt("s", "serial-speed"), opt("m", "model")
+        num = lambda m, default: int(m.group(1)) if m and m.group(1).isdigit() else default
+        com = com.group(1).upper() if com and com.group(1).upper().startswith("COM") else None
+        found.append({"pid": int(pid), "exe": exe, "cmd": cmd, "tcp": num(tcp, 4532), "com": com,
+                      "baud": num(baud, None), "model": num(model, None)})
+    return found
+
+
+def find_rigctlds():
+    """このパソコンで動いている rigctld を調べる（約 1 秒かかる）"""
+    ps = ("[Console]::OutputEncoding = [Text.Encoding]::UTF8; Get-CimInstance Win32_Process -Filter \"Name LIKE 'rigctld%'\" | "
+          "ForEach-Object { \"$($_.ProcessId)`t$($_.ExecutablePath)`t$($_.CommandLine)\" }")
+    try:
+        got = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps], stdin=subprocess.DEVNULL,
+                             capture_output=True, timeout=8, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        return parse_rigctlds(got.stdout.decode("utf-8", "replace").lstrip("\ufeff"))
+    except (OSError, subprocess.SubprocessError):
+        return []
+
+
+# 電源が切れている間に WSJT-X が聞くと、rigctld はその返事待ちで長く止まり、「電源を入れる」の順番が来ない。たまった命令（送信など）が
+# 電源の入った後で無線機に届くこともあった（にせ無線機で確かめた）。そこで、電源を入れるときは rigctld をいったん閉じて
+# 古い命令ごと消し、COM ポートに直接送り、立ち上がったら同じ命令で開き直す（ユーザーの承諾ずみ 2027-01-01）。
+stopped_rigctld = []   # 閉じて、まだ開き直していない rigctld
+
+
+def stop_rigctld(info):
+    stopped_rigctld.append(info)
+    try:
+        os.kill(info["pid"], RIGCTLD_STOP_CODE)   # Windows では、終了コード RIGCTLD_STOP_CODE で終わらせる
+    except OSError:
+        stopped_rigctld.remove(info)
+        raise
+
+
+@atexit.register
+def resume_rigctld():
+    """閉じた rigctld を、同じ命令で開き直す（窓は最小化）。途中でこのソフトを閉じたときも、終わる前に行う"""
+    while stopped_rigctld:
+        info = stopped_rigctld.pop()
+        try:
+            ctypes.windll.kernel32.SetDllDirectoryW(None)   # exe 版: このソフトの DLL の置き場所を引き継がせない
+            si = subprocess.STARTUPINFO(dwFlags=subprocess.STARTF_USESHOWWINDOW, wShowWindow=7)   # 最小化・手前に出さない
+            subprocess.Popen(info["cmd"], executable=info["exe"] or None, cwd=os.path.dirname(info["exe"]) or None,
+                             creationflags=subprocess.CREATE_NEW_CONSOLE, startupinfo=si)
+        except OSError:
+            pass   # 開き直せなければ、つなぐときに「rigctld につながりません」と出る
+
+
+def rigctld_ready(wait):
+    """rigctld がつながりを受け付けるまで待つ"""
+    end = time.monotonic() + wait
+    while time.monotonic() < end:
+        try:
+            socket.create_connection(RIGCTLD_ADDR, 1).close()
+            return True
+        except OSError:
+            time.sleep(0.1)
+    return False
+
+
+def power_on_direct(info, state):
+    """rigctld を閉じ、COM ポートに直接、電源を入れる命令を送り、無線機が答えたら rigctld を開き直す（v2.11.0）。入ったら True。
+    呼ぶ前に、無線機の返事が無い（電源が切れている）ことを確かめておく。画面とは別の糸で動く。"""
+    stop_rigctld(info)
+    r, start = None, time.monotonic()
+    try:
+        while r is None:
+            try:
+                r = Radio.open(info["com"], info["baud"] or 38400)
+            except Exception:
+                if time.monotonic() - start > 5:
+                    return False
+                time.sleep(0.05)
+        alive = lambda: r.identify().startswith("ID")
+        if alive():   # 入っていた。送信の途中で rigctld を閉じたかもしれないので、受信に戻す
+            r.send("TX0;")
+            return True
+        r.send(CMD_POWER_ON)   # 1 回目は無線機を起こすためのダミー
+        time.sleep(POWER_WAKE_MS / 1000)
+        r.send(CMD_POWER_ON)
+        start = time.monotonic()
+        while time.monotonic() - start < RIGCTLD_BOOT_WAIT_S:
+            state["say"] = ("m_power_wait", {"n": int(time.monotonic() - start)})
+            if alive():
+                return True
+            time.sleep(0.2)
+        return False
+    except Exception:
+        return False
+    finally:
+        if r:
+            r.close()
+        resume_rigctld()
+        rigctld_ready(10)
+
 
 class RigctldPort:
     """rigctld に TCP でつなぎ、シリアルポートと同じ使い方（write・read_until など）ができるようにしたもの（v2.10.0）。
@@ -472,6 +596,36 @@ class RigctldPort:
             buf += got
         if read and m.group(1) == b"0":
             self.out += buf[:m.start()].partition(b"Reply: ")[2].rstrip(b"\0\r\n")
+
+    def ask_alive(self):
+        """無線機が ID に答えるか。答えが来なくても、つながりは残す（v2.10.2）。切ると rigctld に古いつながりとして残り、
+        つなぎ直すたびに rigctld が電源を確かめて約 4 秒待たされる。続けて同じつながりで「電源を入れる」を頼む。"""
+        try:
+            self.sock.sendall(b"+w ID;\n")
+            buf, end = b"", time.monotonic() + self.timeout
+            while not re.search(rb"RPRT -?\d+\r?\n$", buf):
+                self.sock.settimeout(max(0.01, end - time.monotonic()))
+                got = self.sock.recv(4096)
+                if not got:
+                    return False
+                buf += got
+            return b"Reply: ID" in buf
+        except OSError:
+            return False
+
+    def power_state(self):
+        """頼んだ「電源を入れる」の答え。まだなら None、できたら True、断られた・切られたら False（待たない。v2.10.1）"""
+        try:
+            if not select.select([self.sock], [], [], 0)[0]:
+                return None
+            got = self.sock.recv(4096)
+        except (OSError, ValueError, TypeError):
+            return False
+        self.out += got
+        ans = self.out.partition(b"set_powerstat:")[2]   # その前にあるのは ask_alive の遅れた答え
+        if not got or b"RPRT -" in ans:
+            return False
+        return True if b"RPRT 0" in ans else None
 
     def read_until(self, term):
         i = self.out.find(term)
@@ -832,6 +986,9 @@ class App(tk.Tk):
         self.radio = None
         self.poll_job = None
         self.settings = self.load_settings()
+        self.rigctlds, self.rigctld_search = [], None   # 動いている rigctld（find_rigctlds）
+        if self.settings.get("rigctld_tcp"):
+            self.set_rigctld_tcp(self.settings["rigctld_tcp"])
         self.lang = "en" if self.settings.get("lang") == "en" else "ja"
         self.i18n = []              # (部品, 文字のキー)。言語を切り替えたら書きかえる
         self.last_msg = ("m_start", {})
@@ -875,7 +1032,7 @@ class App(tk.Tk):
         self.port_var = tk.StringVar()
         self.port_box = ttk.Combobox(f1, textvariable=self.port_var, width=34, state="readonly")
         self.port_box.grid(row=0, column=1, sticky="ew", **pad)
-        self.port_box.bind("<<ComboboxSelected>>", lambda e: self.keep_port("port", self.port_var))
+        self.port_box.bind("<<ComboboxSelected>>", lambda e: self.port_chosen())
         self.tw(ttk.Button(f1, width=10, command=self.refresh_ports), "refresh").grid(row=0, column=2, **pad)
         self.tw(ttk.Label(f1, font=FONT_ITEM), "baud").grid(row=1, column=0, sticky="w", **pad)
         self.baud_var = tk.StringVar(value=str(self.settings.get("baud", 38400)))
@@ -1153,6 +1310,7 @@ class App(tk.Tk):
         self.conn_btn.config(text=self.t("disconnect" if self.radio else "connect"))
         self.update_power_btn()
         self.set_relay_state(*self.relay_state)
+        self.fill_ports()
         self.update_wpm_label()
         self.update_pwr_label()
         self.update_width_label()
@@ -1188,6 +1346,7 @@ class App(tk.Tk):
                 "tune_step": int(self.tune_step_var.get()),
                 "relay_on": bool(self.relay_on_var.get()),
                 "relay_port": self.settings.get("relay_port", ""),
+                **({"rigctld_tcp": self.settings["rigctld_tcp"]} if self.settings.get("rigctld_tcp") else {}),
                 "lang": self.lang}
         try:
             with open(SETTINGS_PATH, "w", encoding="utf-8") as f:
@@ -1199,13 +1358,58 @@ class App(tk.Tk):
         """人が選んだ（つないだ）COM ポートを覚える。「更新」や次の起動では、これを選ぶ。"""
         self.settings[key] = var.get().split(" ")[0]
 
+    def set_rigctld_tcp(self, n):
+        global RIGCTLD_ADDR
+        RIGCTLD_ADDR = ("127.0.0.1", n)
+        self.settings["rigctld_tcp"] = n
+
+    def rigctld_items(self):
+        """一覧に出す rigctld（v2.11.0）: 動いている FTDX10 用のものと、選んである番号。最後は番号を入れる項目"""
+        run = sorted({r["tcp"] for r in self.rigctlds if r["model"] in (None, RIGCTLD_MODEL)})
+        nums = list(run)
+        if RIGCTLD_ADDR[1] not in run and (not run or self.settings.get("port") == RIGCTLD):
+            nums.append(RIGCTLD_ADDR[1])
+        return [f"{RIGCTLD} {n}" + ("  " + self.t("rigctld_running") if n in run else "") for n in nums] + [self.t("rigctld_enter")]
+
+    def port_chosen(self):
+        sel = self.port_var.get()
+        if sel == self.t("rigctld_enter"):
+            n = simpledialog.askinteger(self.t("app_name"), self.t("q_rigctld_tcp"), parent=self,
+                                        initialvalue=RIGCTLD_ADDR[1], minvalue=1, maxvalue=65535)
+            if n:
+                self.set_rigctld_tcp(n)
+                self.settings["port"] = RIGCTLD
+                self.save_settings()
+            self.fill_ports()   # 取り消したら、前の選び方に戻る
+            return
+        if sel.startswith(RIGCTLD + " "):
+            self.set_rigctld_tcp(int(sel.split(" ")[1]))
+        self.keep_port("port", self.port_var)
+
     def refresh_ports(self):
-        items = list_serial_ports()
+        self.ports = list_serial_ports()
+        self.fill_ports()
+        box = self.rigctld_search = {}   # 動いている rigctld は別の糸で調べる（約 1 秒かかる）
+        threading.Thread(target=lambda: box.update(found=find_rigctlds()), daemon=True).start()
+        self.after(100, lambda: self.rigctld_found(box))
+
+    def rigctld_found(self, box):
+        if box is not self.rigctld_search:   # もう一度「更新」が押された
+            return
+        if "found" not in box:
+            self.after(100, lambda: self.rigctld_found(box))
+            return
+        self.rigctlds = box["found"]
+        self.fill_ports()
+
+    def fill_ports(self):
+        items = self.ports
         # rigctld は、人が選んだときだけ使う（COM ポートが無いときの代わりにはしない）
-        with_rigctld = items + ["{}  {}:{} (Hamlib)".format(RIGCTLD, *RIGCTLD_ADDR)]
+        with_rigctld = items + self.rigctld_items()
         self.port_box["values"] = with_rigctld
         saved = self.settings.get("port")
-        pick = next((i for i in with_rigctld if i.split(" ")[0] == saved), None)
+        want = [RIGCTLD, str(RIGCTLD_ADDR[1])] if saved == RIGCTLD else [saved]
+        pick = next((i for i in with_rigctld if i.split(" ")[:len(want)] == want), None)
         if pick is None and items:
             pick = items[0]
         self.port_var.set(pick or "")
@@ -1267,10 +1471,13 @@ class App(tk.Tk):
         if not port:
             messagebox.showwarning(self.t("app_name"), self.t("e_noport"))
             return
+        if port == RIGCTLD and not self.radio_on:
+            self.power_on_rigctld(port)
+            return
         r = None
         try:
             r = Radio.open(port, int(self.baud_var.get()))
-            alive = r.identify().startswith("ID")
+            alive = r.ser.ask_alive() if isinstance(r.ser, RigctldPort) else r.identify().startswith("ID")
         except Exception as e:
             if r:
                 r.close()
@@ -1293,6 +1500,66 @@ class App(tk.Tk):
                     self.say("m_already_on")
             else:
                 self.power_on(r, port)
+
+    def power_on_rigctld(self, port):
+        """rigctld 経由で電源を入れる（v2.11.0）。切れていると確かめてから rigctld をいったん閉じ、COM ポートに直接送る。
+        rigctld の起動の命令が分からないときは、rigctld に頼む（遅い）。時間がかかるので別の糸で行う"""
+        self.power_busy = True
+        self.update_power_btn()
+        self.conn_btn.config(state="disabled")
+        self.say("m_powering_on", port=port)
+        state = {}
+
+        def job():
+            r = None
+            try:
+                r = Radio.open(RIGCTLD, 0, timeout=RIGCTLD_OFF_CHECK_S)
+                if r.ser.ask_alive():
+                    state["end"] = "already"
+                    return
+                info = next((i for i in find_rigctlds() if i["tcp"] == RIGCTLD_ADDR[1] and i["com"]), None)
+                if info:
+                    state["say"] = ("m_rigctld_restart", {})
+                    try:
+                        r.close()
+                        power_on_direct(info, state)
+                        state["end"] = "on"
+                        return
+                    except OSError:   # 閉じられない（管理者で動いているなど）
+                        r = Radio.open(RIGCTLD, 0)
+                r.send(CMD_POWER_ON)
+                end = time.monotonic() + RIGCTLD_POWER_ASK_S
+                while r.ser.power_state() is None and time.monotonic() < end:
+                    time.sleep(0.2)
+                state["end"] = "on"
+            except Exception as e:
+                state["error"], state["end"] = e, "fail"
+            finally:
+                if r:
+                    r.close()
+        threading.Thread(target=job, daemon=True).start()
+        self.power_on_poll(port, state)
+
+    def power_on_poll(self, port, state):
+        if "say" in state:
+            key, kw = state.pop("say")
+            self.say(key, **kw)
+        end = state.get("end")
+        if not end:
+            self.after(100, lambda: self.power_on_poll(port, state))
+        elif end == "on":
+            self.power_start = time.monotonic()
+            self.power_try_connect()
+        else:
+            self.power_done()
+            if end == "already":
+                self.set_radio_on(True)
+                if self.connect():
+                    self.say("m_already_on")
+            else:
+                info = str(state["error"])
+                self.say("m_conn_fail")
+                messagebox.showerror(self.t("app_name"), self.t("e_rigctld_fail", addr="{}:{}".format(*RIGCTLD_ADDR), info=info))
 
     def power_off(self, r, temp, confirm=True):
         """r に PS0; を送って電源を切る。temp は、このためだけに開いたポート（切断中）かどうか。"""
@@ -1382,8 +1649,8 @@ class App(tk.Tk):
             self.power_done()
             self.say("m_port_open_fail", port=port, e=e)
             return
-        r.close()  # 立ち上がったら、いつもの「接続」で速さを探してつなぐ
         self.power_start = time.monotonic()
+        r.close()  # 立ち上がったら、いつもの「接続」で速さを探してつなぐ
         self.after(POWER_RETRY_MS, self.power_try_connect)
 
     def power_try_connect(self):
@@ -2380,12 +2647,14 @@ class FakeFTDX10:
 
 def fake_rigctld(fake):
     """テスト用の、にせの rigctld（本物の Hamlib 4.7.1 の返し方のまね）。→ (待ち受けるソケット, アドレス)"""
-    import threading
     srv = socket.create_server(("127.0.0.1", 0))
+    fake.stopped = False   # rigctld を閉じてある
 
     def serve(con):
         with con, con.makefile("rb") as lines:
             for line in lines:
+                if fake.stopped:
+                    return
                 verb, rest = line.decode().rstrip("\n").split(" ", 1)
                 if verb == "+\\set_powerstat":
                     fake.log.append(verb)
@@ -2451,6 +2720,88 @@ def selftest_rigctld():
         r.close()
     with mock.patch.dict(globals(), RIGCTLD_ADDR=addr):  # rigctld が動いていない
         assert find_radio(RIGCTLD, 38400)[0] is None and not probe_radio(RIGCTLD, 38400)
+
+
+def selftest_rigctld_power():
+    """rigctld 経由の画面で電源を入れる（v2.11.0）: rigctld を閉じて直接送る・分からなければ rigctld に頼む。番号の選び方も"""
+    import tempfile
+    from unittest import mock
+    lines = ('11\tC:\\あ b\\rigctld-wsjtx.exe\t"C:\\あ b\\rigctld-wsjtx.exe"  -m 1042 -r COM7 -s 38400 -T 127.0.0.1\r\n'
+             '12\tC:\\r.exe\trigctld.exe --model=3081 -r \\\\.\\COM19 -s 115200 -t 4533\r\n13\t\t\r\n14\tr\tr -m 2 -r 127.0.0.1:5 -t4599\n')
+    got = parse_rigctlds(lines)
+    assert [(r["pid"], r["tcp"], r["com"], r["baud"], r["model"]) for r in got] == [
+        (11, 4532, "COM7", 38400, 1042), (12, 4533, "COM19", 115200, 3081), (14, 4599, None, None, 2)], got
+    fake, direct = FakeFTDX10(), []
+    srv, addr = fake_rigctld(fake)
+    real = Radio.open.__func__
+    known = [dict(pid=1, exe="", cmd="", tcp=addr[1], com="COM7", baud=38400, model=1042),
+             dict(pid=2, exe="", cmd="", tcp=4533, com="COM9", baud=115200, model=3081)]
+
+    def fake_open(cls, port, baud, timeout=0.3):
+        if port == RIGCTLD:
+            return real(cls, port, baud, timeout)
+        assert (port, baud) == ("COM7", 38400)
+        if not fake.stopped:
+            raise PermissionError("busy")
+        direct.append(port)
+        return Radio(fake)
+
+    def stop(info):
+        assert info["pid"] == 1 and not fake.power
+        fake.stopped = True
+
+    def resume():
+        fake.stopped = False
+    answer = [None]
+    with srv, tempfile.TemporaryDirectory() as d, mock.patch.dict(
+            globals(), RIGCTLD_ADDR=addr, find_rigctlds=lambda: known, stop_rigctld=stop, resume_rigctld=resume,
+            SETTINGS_PATH=os.path.join(d, "s.json"), OLD_SETTINGS_PATH=os.path.join(d, "o.json"),
+            messagebox=mock.Mock(), list_serial_ports=lambda: [], POWER_WAKE_MS=100, POWER_RETRY_MS=100, RIGCTLD_OFF_CHECK_S=1.0),\
+            mock.patch.object(simpledialog, "askinteger", lambda *a, **k: answer[0]), mock.patch.object(Radio, "open", classmethod(fake_open)):
+        with open(SETTINGS_PATH, "w", encoding="utf-8") as f:
+            json.dump({"port": RIGCTLD}, f)
+        a = App()
+        a.withdraw()
+        errors = []
+        a.report_callback_exception = lambda *e: errors.append(e[1])
+
+        def spin(cond, what):
+            end = time.monotonic() + 12
+            while not cond():
+                assert time.monotonic() < end, (what, a.last_msg, fake.log[-5:])
+                a.update()
+                time.sleep(0.01)
+        # 番号: 動いているものだけ（ほかの機種は出さない）・手で入れる・取り消す・一覧から選ぶ
+        spin(lambda: a.rigctlds, "find")
+        assert list(a.port_box["values"]) == [f"{RIGCTLD} {addr[1]}  " + a.t("rigctld_running"), a.t("rigctld_enter")]
+        for answer[0], want in ((4600, 4600), (None, 4600)):
+            a.port_var.set(a.t("rigctld_enter"))
+            a.port_chosen()
+            assert RIGCTLD_ADDR[1] == want and a.port_var.get() == f"{RIGCTLD} {want}" and a.load_settings()["rigctld_tcp"] == want
+        a.port_var.set(a.port_box["values"][0])
+        a.port_chosen()
+        assert RIGCTLD_ADDR == addr and a.connect()
+        for case in ("restart", "ask"):
+            a.power_pressed()
+            spin(lambda: not a.powering_off, case)
+            assert not fake.power and not a.radio
+            fake.woke = False
+            direct.clear()
+            if case == "ask":   # rigctld の起動の命令が分からない
+                known.clear()
+            a.power_pressed()
+            spin(lambda: not a.power_busy, case)
+            assert fake.power and a.radio and a.last_msg[0] == "m_connected_rigctld" and not fake.stopped, (case, a.last_msg)
+            assert bool(direct) == (case == "restart"), case
+        # もう入っていた: rigctld は閉じずにつなぐ
+        a.disconnect("m_disconnected")
+        a.set_radio_on(False)
+        direct.clear()
+        a.power_pressed()
+        spin(lambda: not a.power_busy, "already")
+        assert a.radio and a.last_msg[0] == "m_already_on" and not direct
+        a.finish_close()
+        assert not errors, errors
 
 
 def selftest():
@@ -2606,8 +2957,10 @@ def selftest():
     assert is_cat_cmd("FA;") and is_cat_cmd("EX010101;")
     assert not any(is_cat_cmd(c) for c in ("\ufffd\ufffdFA;", "\x00A;", "?;", ";"))
     assert clean_settings([]) == {} and clean_settings({"baud": "x", "tune_step": None, "port": 3, "x10": True}) == {"x10": True}
+    assert clean_settings({"rigctld_tcp": 4600}) and not clean_settings({"rigctld_tcp": 0}) and not clean_settings({"rigctld_tcp": "4600"})
     assert clean_settings({"baud": 9600, "tune_step": 100, "port": "COM5"}) == {"baud": 9600, "tune_step": 100, "port": "COM5"}
     selftest_rigctld()
+    selftest_rigctld_power()
     selftest_gui()
     print("selftest OK")
 
@@ -2643,7 +2996,7 @@ def selftest_gui():
     boxes = mock.Mock()
     with tempfile.TemporaryDirectory() as d, mock.patch.multiple(
             sys.modules[__name__], SETTINGS_PATH=os.path.join(d, "s.json"), OLD_SETTINGS_PATH=os.path.join(d, "old.json"),
-            list_serial_ports=lambda: list(ports), messagebox=boxes):
+            list_serial_ports=lambda: list(ports), find_rigctlds=lambda: [], messagebox=boxes):
 
         def start(settings=None):
             with open(SETTINGS_PATH, "w", encoding="utf-8") as f:
@@ -2688,7 +3041,7 @@ def selftest_gui():
             assert a.port_var.get() == ports[1]
 
             # rigctld（v2.10.0）: 一覧の最後に出る。自分からは選ばない。選んで保存したら、次も選ばれる
-            assert a.port_box["values"][-1].startswith(RIGCTLD + " ") and not a.port_var.get().startswith(RIGCTLD)
+            assert a.port_box["values"][-2].startswith(RIGCTLD + " ") and not a.port_var.get().startswith(RIGCTLD)
             assert not any(v.startswith(RIGCTLD) for v in a.relay_box["values"])
             a.settings["port"] = RIGCTLD
             a.refresh_ports()
